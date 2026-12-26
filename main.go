@@ -9,6 +9,7 @@ import (
 
 	"github.com/Kaese72/cloud-user-registry/cloudtoken"
 	"github.com/Kaese72/huemie-lib/health"
+	"github.com/Kaese72/huemie-lib/k8sauth"
 	"github.com/Kaese72/huemie-lib/telemetry"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humamux"
@@ -30,6 +31,15 @@ commands:
   api        Run the HTTP API (public and internal listeners)
   daily-job  Cancel unneeded Grace Periods once, then exit
 `
+
+// internalTrustedServiceAccountNames are the only Kubernetes ServiceAccounts
+// allowed to call the internal listener (Consume and Release) -- see
+// k8sauth.RequireServiceAccount. Hardcoded, not configuration: it is a
+// security boundary of this service, not a per-deployment knob. Empty until
+// the first service calls them, so every call is refused. Each caller needs
+// its own ServiceAccount: never add "default", which every pod without one
+// runs as.
+var internalTrustedServiceAccountNames = []string{}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -81,8 +91,7 @@ func runAPI() error {
 		service.New(store, time.Now),
 		store,
 		publicKey,
-		userregistry.NewClient(config.Loaded.UserRegistry.BaseURL, config.Loaded.UserRegistry.PublicBaseURL, config.Loaded.UserRegistry.ServiceToken),
-		webapp.ParseTokenList(config.Loaded.Auth.ServiceTokens),
+		userregistry.NewClient(config.Loaded.UserRegistry.BaseURL, config.Loaded.UserRegistry.PublicBaseURL, config.Loaded.UserRegistry.ServiceAccountTokenPath),
 	)
 
 	router := mux.NewRouter()
@@ -91,9 +100,23 @@ func runAPI() error {
 	humaConfig.DocsPath = webapp.DocsPath
 	app.Register(humamux.New(router, humaConfig))
 
+	clientset, err := k8sauth.NewInClusterClientset(config.Loaded.Kubernetes.ApiserverProxyURL)
+	if err != nil {
+		return fmt.Errorf("failed to build in-cluster Kubernetes clientset: %w", err)
+	}
+	namespace := config.Loaded.Debug.Namespace
+	if namespace == "" {
+		namespace, err = k8sauth.CurrentNamespace()
+		if err != nil {
+			return fmt.Errorf("failed to determine this pod's own namespace: %w", err)
+		}
+	}
+
 	// Internal-only API for other cloud services, on its own port so the
-	// public ingress can never route to it.
+	// public ingress can never route to it. The handlers don't authenticate
+	// the caller themselves; this middleware does it for every route.
 	internalRouter := mux.NewRouter()
+	internalRouter.Use(k8sauth.RequireServiceAccount(clientset, internalTrustedServiceAccountNames, config.Loaded.Internal.TokenAudience, namespace))
 	internalHumaConfig := huma.DefaultConfig("subscription-service-internal", "1.0.0")
 	internalHumaConfig.OpenAPIPath = "/subscription-service/internal/openapi"
 	internalHumaConfig.DocsPath = ""

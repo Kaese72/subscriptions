@@ -204,7 +204,9 @@ A **Bundle Instance** can be deactivated once.
 * Written in Go
 * Uses the same HTTP server tools as the other Humi microservices (huma)
 * Runs as multiple instances
-* Has its own database, database user and secret (see `huemie-gitops-base/cloud/base/`)
+* Has its own database, database user and secret (see
+  `huemie-gitops-base/cloud/base/subscription-service/`, whose README covers the secrets to create
+  before the first sync)
 * Sends events via RabbitMQ once there are events to send
 * The daily job runs as a Kubernetes CronJob, using the same binary in a separate mode, so only
   one copy runs regardless of the number of instances. It is idempotent, so running it twice
@@ -229,8 +231,8 @@ Purchasing and deactivating require the caller to be a member and an admin of th
 their use token, checked live on every request:
 
 * Membership: cloud-user-registry's internal
-  `/cloud-user-registry/v0/internal/groups/{groupId}/members/{userId}`, with this service's
-  service token.
+  `/cloud-user-registry/v0/internal/groups/{groupId}/members/{userId}`, called as this service's
+  own Kubernetes ServiceAccount.
 * Admin: cloud-user-registry's internal endpoints don't say whether a member is an admin, so this
   service asks its public `/cloud-user-registry/v0/groups/current` with the user's own token
   (in-cluster, at `user-registry.public-base-url`). Once cloud-user-registry's internal member
@@ -251,7 +253,7 @@ bumping every caller.
 It lives in `consumption/` (`github.com/Kaese72/subscriptions/consumption`):
 
 ```go
-client := consumption.NewClient("http://subscription-service:8081", serviceToken)
+client := consumption.NewClient("http://subscription-service:8081", serviceAccountTokenPath)
 resp, err := client.Consume(ctx, consumption.ConsumeRequest{
 	GroupID:       groupID,
 	Feature:       consumption.FeatureCloudConnectExposeOnCloud,
@@ -264,6 +266,11 @@ if consumption.IsRefused(err) {
 }
 ```
 
+`serviceAccountTokenPath` is the caller's own projected Kubernetes ServiceAccount token, issued for
+the audience `humi-subscription-service-internal`. To add a caller, give it its own ServiceAccount
+and add that to `internalTrustedServiceAccountNames` in `main.go`, and allow it in the NetworkPolicy
+(both directions).
+
 ## Endpoints
 
 HTTP endpoints are formatted as `/subscription-service/vX/...`, where `vX` is bumped when we need
@@ -274,8 +281,8 @@ cloud-ui.
 * User endpoints: `/subscription-service/v0/...`
 * Admin endpoints: `/subscription-service/v0/admin/...`
 * Internal endpoints (*Consume*, *Release*): served on a separate internal-only listener that the
-  ingress never routes, like cloud-user-registry's port 8081, and authenticated with service
-  tokens.
+  ingress never routes, like cloud-user-registry's port 8081. Callers authenticate as their own
+  Kubernetes ServiceAccount, verified with the TokenReview API (`huemie-lib/k8sauth`).
 
 Renaming the other services' endpoints to the same `-service` scheme is planned for later.
 
@@ -317,7 +324,7 @@ All act on the **Group** in the caller's use token.
 | GET | `/subscription-service/v0/admin/consumption?groupId=&feature=` | **Consumption** records |
 | DELETE | `/subscription-service/v0/admin/consumption?groupId=&feature=&distinguisher=` | Delete one (orphan cleanup) |
 
-### Internal endpoints (port 8081, service token)
+### Internal endpoints (port 8081, Kubernetes ServiceAccount token)
 
 | Method | Path | |
 |---|---|---|
@@ -350,12 +357,14 @@ Database migrations are applied by the migrater image (`Dockerfile.migrater`, Fl
 | `DATABASE_PASSWORD` | | |
 | `DATABASE_DATABASE` | `subscriptions` | |
 | `AUTH_USE_TOKEN_RSA_PUBLIC_KEY_PATH` | | api: cloud-user-registry's public key |
-| `AUTH_SERVICE_TOKENS` | | api: comma-separated tokens accepted on the internal listener |
 | `USER_REGISTRY_BASE_URL` | `http://cloud-user-registry:8081` | api: its internal listener |
 | `USER_REGISTRY_PUBLIC_BASE_URL` | `http://cloud-user-registry:8080` | api: its public listener |
-| `USER_REGISTRY_SERVICE_TOKEN` | | api: one of cloud-user-registry's `auth.service-tokens` |
+| `USER_REGISTRY_SERVICE_ACCOUNT_TOKEN_PATH` | | api: this pod's projected ServiceAccount token for the audience `humi-cloud-user-registry-internal` |
 | `PORT` | `8080` | |
 | `INTERNAL_PORT` | `8081` | |
+| `INTERNAL_TOKEN_AUDIENCE` | `humi-subscription-service-internal` | api: audience callers' ServiceAccount tokens must be issued for |
+| `KUBERNETES_APISERVER_PROXY_URL` | | api: HTTP CONNECT proxy to reach the Kubernetes API through |
+| `DEBUG_NAMESPACE` | | api: local development only, the namespace callers must be in when not running in a pod |
 
 ## Development
 

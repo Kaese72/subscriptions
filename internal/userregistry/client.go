@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,22 +27,27 @@ type Client interface {
 type httpClient struct {
 	baseURL       string
 	publicBaseURL string
-	serviceToken  string
+	tokenPath     string
 	httpClient    *http.Client
 }
 
 // NewClient returns a Client. baseURL is cloud-user-registry's internal
-// listener, used with serviceToken; publicBaseURL is its public listener,
-// used with the user's own token.
-func NewClient(baseURL string, publicBaseURL string, serviceToken string) Client {
-	return httpClient{baseURL: baseURL, publicBaseURL: publicBaseURL, serviceToken: serviceToken, httpClient: &http.Client{Timeout: 10 * time.Second}}
+// listener, used with this pod's own projected Kubernetes ServiceAccount
+// token, read from tokenPath; publicBaseURL is its public listener, used with
+// the user's own token.
+func NewClient(baseURL string, publicBaseURL string, tokenPath string) Client {
+	return httpClient{baseURL: baseURL, publicBaseURL: publicBaseURL, tokenPath: tokenPath, httpClient: &http.Client{Timeout: 10 * time.Second}}
 }
 
 func (c httpClient) IsPlatformAdmin(ctx context.Context, userID int64) (bool, error) {
 	var out struct {
 		PlatformAdmin bool `json:"platformAdmin"`
 	}
-	err := c.get(ctx, c.baseURL+"/cloud-user-registry/v0/internal/users/"+strconv.FormatInt(userID, 10)+"/platform-admin", "Bearer "+c.serviceToken, &out)
+	authorization, err := c.serviceAccountAuthorization()
+	if err != nil {
+		return false, err
+	}
+	err = c.get(ctx, c.baseURL+"/cloud-user-registry/v0/internal/users/"+strconv.FormatInt(userID, 10)+"/platform-admin", authorization, &out)
 	return out.PlatformAdmin, err
 }
 
@@ -48,7 +55,11 @@ func (c httpClient) IsGroupMember(ctx context.Context, groupID int64, userID int
 	var out struct {
 		IsMember bool `json:"isMember"`
 	}
-	err := c.get(ctx, fmt.Sprintf("%s/cloud-user-registry/v0/internal/groups/%d/members/%d", c.baseURL, groupID, userID), "Bearer "+c.serviceToken, &out)
+	authorization, err := c.serviceAccountAuthorization()
+	if err != nil {
+		return false, err
+	}
+	err = c.get(ctx, fmt.Sprintf("%s/cloud-user-registry/v0/internal/groups/%d/members/%d", c.baseURL, groupID, userID), authorization, &out)
 	return out.IsMember, err
 }
 
@@ -61,6 +72,17 @@ func (c httpClient) IsCurrentGroupAdmin(ctx context.Context, authHeader string) 
 	}
 	err := c.get(ctx, c.publicBaseURL+"/cloud-user-registry/v0/groups/current", authHeader, &out)
 	return out.Admin, err
+}
+
+// serviceAccountAuthorization returns the Authorization header value for the
+// internal listener. The token is read on every call rather than cached:
+// kubelet rotates a projected ServiceAccount token's contents in place.
+func (c httpClient) serviceAccountAuthorization() (string, error) {
+	token, err := os.ReadFile(c.tokenPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read service account token: %w", err)
+	}
+	return "Bearer " + strings.TrimSpace(string(token)), nil
 }
 
 func (c httpClient) get(ctx context.Context, url string, authorization string, out interface{}) error {

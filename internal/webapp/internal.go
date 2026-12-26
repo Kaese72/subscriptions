@@ -10,14 +10,10 @@ import (
 // Consume asks to consume a Feature for a Group. A refusal (it would exceed
 // the Group's allowance) is a 409 with a consumption.RefusedError body.
 func (app WebApp) Consume(ctx context.Context, input *struct {
-	Authorization string `header:"Authorization"`
-	Body          consumption.ConsumeRequest
+	Body consumption.ConsumeRequest
 }) (*struct {
 	Body consumption.ConsumeResponse
 }, error) {
-	if err := app.checkServiceToken(input.Authorization); err != nil {
-		return nil, err
-	}
 	resp, err := app.service.Consume(ctx, input.Body)
 	if err != nil {
 		var refused *consumption.RefusedError
@@ -35,12 +31,8 @@ func (app WebApp) Consume(ctx context.Context, input *struct {
 // Release releases what was consumed for a distinguisher. Releasing something
 // that isn't recorded succeeds.
 func (app WebApp) Release(ctx context.Context, input *struct {
-	Authorization string `header:"Authorization"`
-	Body          consumption.ReleaseRequest
+	Body consumption.ReleaseRequest
 }) (*struct{}, error) {
-	if err := app.checkServiceToken(input.Authorization); err != nil {
-		return nil, err
-	}
 	if err := app.service.Release(ctx, input.Body); err != nil {
 		return nil, toHumaError(ctx, err, "", "failed to release")
 	}

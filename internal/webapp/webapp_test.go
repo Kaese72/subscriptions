@@ -57,7 +57,7 @@ func setup(t *testing.T, users fakeUsers) (humatest.TestAPI, humatest.TestAPI, s
 		t.Fatal(err)
 	}
 	store := nilStore{}
-	app := New(service.New(store, time.Now), store, &key.PublicKey, users, []string{"service-token"})
+	app := New(service.New(store, time.Now), store, &key.PublicKey, users)
 	// The real router adapter, since paths use gorilla/mux regex syntax.
 	api := humatest.Wrap(t, humamux.New(mux.NewRouter(), huma.DefaultConfig("test", "1.0.0")))
 	app.Register(api)
@@ -102,22 +102,9 @@ func TestAdminEndpointsRequirePlatformAdmin(t *testing.T) {
 	}
 }
 
-func TestInternalEndpointsRequireServiceToken(t *testing.T) {
-	_, internalAPI, userAuth := setup(t, fakeUsers{})
-	body := map[string]interface{}{"groupId": 3, "feature": "cloud-connect-expose-on-cloud", "distinguisher": "1"}
-	for _, auth := range []string{userAuth, "Authorization: Bearer wrong"} {
-		if resp := internalAPI.Post(prefix+"/internal/consumption/consume", auth, body); resp.Code != http.StatusUnauthorized {
-			t.Fatalf("consume: got %d: %s", resp.Code, resp.Body.String())
-		}
-		if resp := internalAPI.Post(prefix+"/internal/consumption/release", auth, body); resp.Code != http.StatusUnauthorized {
-			t.Fatalf("release: got %d: %s", resp.Code, resp.Body.String())
-		}
-	}
-}
-
 func TestConsumeUnknownFeature(t *testing.T) {
 	_, internalAPI, _ := setup(t, fakeUsers{})
-	resp := internalAPI.Post(prefix+"/internal/consumption/consume", "Authorization: Bearer service-token",
+	resp := internalAPI.Post(prefix+"/internal/consumption/consume",
 		map[string]interface{}{"groupId": 3, "feature": "nope", "distinguisher": "1"})
 	if resp.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("got %d: %s", resp.Code, resp.Body.String())
@@ -152,11 +139,11 @@ func (emptyGroupTx) ConsumptionExists(ctx context.Context, feature string, disti
 
 func TestConsumeRefusedIs409(t *testing.T) {
 	store := emptyGroupStore{}
-	app := New(service.New(store, time.Now), store, nil, fakeUsers{}, []string{"service-token"})
+	app := New(service.New(store, time.Now), store, nil, fakeUsers{})
 	internalAPI := humatest.Wrap(t, humamux.New(mux.NewRouter(), huma.DefaultConfig("test-internal", "1.0.0")))
 	app.RegisterInternal(internalAPI)
 
-	resp := internalAPI.Post(prefix+"/internal/consumption/consume", "Authorization: Bearer service-token",
+	resp := internalAPI.Post(prefix+"/internal/consumption/consume",
 		map[string]interface{}{"groupId": 3, "feature": consumption.FeatureCloudConnectExposeOnCloud, "distinguisher": "1"})
 	if resp.Code != http.StatusConflict {
 		t.Fatalf("got %d: %s", resp.Code, resp.Body.String())
@@ -167,12 +154,5 @@ func TestConsumeRefusedIs409(t *testing.T) {
 	}
 	if refused.Status != http.StatusConflict || refused.Allowance != 0 || refused.Consumed != 0 || refused.Detail == "" {
 		t.Fatalf("unexpected body %s", resp.Body.String())
-	}
-}
-
-func TestParseTokenList(t *testing.T) {
-	got := ParseTokenList(" a, ,b ")
-	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
-		t.Fatalf("got %v", got)
 	}
 }

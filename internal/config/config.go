@@ -26,36 +26,31 @@ func (conf DatabaseConfig) Validate() error {
 	return nil
 }
 
-// AuthConfig configures the two kinds of callers of the api mode:
-//   - users, with a use token issued by cloud-user-registry, verified with
-//     UseTokenRSAPublicKeyPath
-//   - other cloud services calling the internal listener, with one of
-//     ServiceTokens (comma-separated, so a token can be rotated by adding the
-//     new one before removing the old one)
+// AuthConfig configures how users are authenticated in the api mode: with a
+// use token issued by cloud-user-registry, verified with
+// UseTokenRSAPublicKeyPath. Other cloud services are authenticated on the
+// internal listener instead; see InternalConfig.
 type AuthConfig struct {
 	UseTokenRSAPublicKeyPath string `json:"use-token-rsa-public-key-path" mapstructure:"use-token-rsa-public-key-path"`
-	ServiceTokens            string `json:"service-tokens" mapstructure:"service-tokens"`
 }
 
 func (conf AuthConfig) Validate() error {
 	if conf.UseTokenRSAPublicKeyPath == "" {
 		return errors.New("must supply auth use-token-rsa-public-key-path")
 	}
-	if conf.ServiceTokens == "" {
-		return errors.New("must supply auth service-tokens")
-	}
 	return nil
 }
 
 // UserRegistryConfig points at cloud-user-registry. BaseURL is its internal
-// listener (membership and platform admin checks, with ServiceToken, which
-// must be one of that service's auth service-tokens). PublicBaseURL is its
+// listener (membership and platform admin checks, authenticated with this
+// pod's own projected, audience-bound Kubernetes ServiceAccount token, read
+// from ServiceAccountTokenPath). PublicBaseURL is its
 // public listener, used to read whether a user is an admin of their current
 // Group with the user's own token; see the README's "Group admins".
 type UserRegistryConfig struct {
-	BaseURL       string `json:"base-url" mapstructure:"base-url"`
-	PublicBaseURL string `json:"public-base-url" mapstructure:"public-base-url"`
-	ServiceToken  string `json:"service-token" mapstructure:"service-token"`
+	BaseURL                 string `json:"base-url" mapstructure:"base-url"`
+	PublicBaseURL           string `json:"public-base-url" mapstructure:"public-base-url"`
+	ServiceAccountTokenPath string `json:"service-account-token-path" mapstructure:"service-account-token-path"`
 }
 
 func (conf UserRegistryConfig) Validate() error {
@@ -65,10 +60,46 @@ func (conf UserRegistryConfig) Validate() error {
 	if conf.PublicBaseURL == "" {
 		return errors.New("must supply user-registry public-base-url")
 	}
-	if conf.ServiceToken == "" {
-		return errors.New("must supply user-registry service-token")
+	if conf.ServiceAccountTokenPath == "" {
+		return errors.New("must supply user-registry service-account-token-path")
 	}
 	return nil
+}
+
+// InternalConfig configures the internal listener used only by other cloud
+// services, each authenticated as its own Kubernetes ServiceAccount via the
+// TokenReview API (huemie-lib/k8sauth).
+type InternalConfig struct {
+	// TokenAudience is the audience a caller's ServiceAccount token must have
+	// been issued for. Must match the `audience` on the callers' projected
+	// ServiceAccount token volumes.
+	TokenAudience string `json:"token-audience" mapstructure:"token-audience"`
+}
+
+func (conf InternalConfig) Validate() error {
+	if conf.TokenAudience == "" {
+		return errors.New("must supply internal token-audience")
+	}
+	return nil
+}
+
+// KubernetesConfig configures this process's own Kubernetes clientset, used
+// to verify the ServiceAccount tokens presented to the internal listener.
+type KubernetesConfig struct {
+	// ApiserverProxyURL, if set, routes TokenReview calls through an HTTP
+	// CONNECT proxy dedicated to reaching the apiserver -- see
+	// huemie-lib/k8sauth.NewInClusterClientset for why this is its own
+	// setting rather than a generic HTTPS_PROXY env var.
+	ApiserverProxyURL string `json:"apiserver-proxy-url" mapstructure:"apiserver-proxy-url"`
+}
+
+// DebugConfig holds settings that exist only to make local development
+// possible and must never be set in a real deployment.
+type DebugConfig struct {
+	// Namespace overrides huemie-lib/k8sauth.CurrentNamespace() for the
+	// internal listener's ServiceAccount check. Only needed when running
+	// outside a pod. Left empty, the real namespace is read as normal.
+	Namespace string `json:"namespace" mapstructure:"namespace"`
 }
 
 type Config struct {
@@ -77,6 +108,9 @@ type Config struct {
 	UserRegistry UserRegistryConfig `json:"user-registry" mapstructure:"user-registry"`
 	Port         int                `json:"port" mapstructure:"port"`
 	InternalPort int                `json:"internal-port" mapstructure:"internal-port"`
+	Internal     InternalConfig     `json:"internal" mapstructure:"internal"`
+	Kubernetes   KubernetesConfig   `json:"kubernetes" mapstructure:"kubernetes"`
+	Debug        DebugConfig        `json:"debug" mapstructure:"debug"`
 }
 
 // ValidateAPI validates what the api mode needs.
@@ -85,6 +119,9 @@ func (conf Config) ValidateAPI() error {
 		return err
 	}
 	if err := conf.Auth.Validate(); err != nil {
+		return err
+	}
+	if err := conf.Internal.Validate(); err != nil {
 		return err
 	}
 	return conf.UserRegistry.Validate()
@@ -111,13 +148,12 @@ func init() {
 	viper.SetDefault("database.database", "subscriptions")
 
 	viper.BindEnv("auth.use-token-rsa-public-key-path")
-	viper.BindEnv("auth.service-tokens")
 
 	viper.BindEnv("user-registry.base-url")
 	viper.SetDefault("user-registry.base-url", "http://cloud-user-registry:8081")
 	viper.BindEnv("user-registry.public-base-url")
 	viper.SetDefault("user-registry.public-base-url", "http://cloud-user-registry:8080")
-	viper.BindEnv("user-registry.service-token")
+	viper.BindEnv("user-registry.service-account-token-path")
 
 	viper.BindEnv("logging.stdout")
 	viper.SetDefault("logging.stdout", true)
@@ -127,6 +163,15 @@ func init() {
 	viper.SetDefault("port", 8080)
 	viper.BindEnv("internal-port")
 	viper.SetDefault("internal-port", 8081)
+
+	viper.BindEnv("internal.token-audience")
+	viper.SetDefault("internal.token-audience", "humi-subscription-service-internal")
+
+	viper.BindEnv("kubernetes.apiserver-proxy-url")
+
+	// Local-development-only override. Never set this in a real deployment --
+	// see DebugConfig.
+	viper.BindEnv("debug.namespace")
 
 	err := viper.Unmarshal(&Loaded)
 	if err != nil {

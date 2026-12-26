@@ -6,10 +6,8 @@ package webapp
 import (
 	"context"
 	"crypto/rsa"
-	"crypto/subtle"
 	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/Kaese72/cloud-user-registry/cloudtoken"
 	"github.com/danielgtaylor/huma/v2"
@@ -31,15 +29,14 @@ const (
 )
 
 type WebApp struct {
-	service       service.Service
-	store         persistence.Store
-	publicKey     *rsa.PublicKey
-	users         userregistry.Client
-	serviceTokens []string
+	service   service.Service
+	store     persistence.Store
+	publicKey *rsa.PublicKey
+	users     userregistry.Client
 }
 
-func New(svc service.Service, store persistence.Store, publicKey *rsa.PublicKey, users userregistry.Client, serviceTokens []string) WebApp {
-	return WebApp{service: svc, store: store, publicKey: publicKey, users: users, serviceTokens: serviceTokens}
+func New(svc service.Service, store persistence.Store, publicKey *rsa.PublicKey, users userregistry.Client) WebApp {
+	return WebApp{service: svc, store: store, publicKey: publicKey, users: users}
 }
 
 // Register registers the user and admin endpoints.
@@ -65,25 +62,15 @@ func (app WebApp) Register(api huma.API) {
 	huma.Delete(api, prefix+"/admin/consumption", app.AdminDeleteConsumption)
 }
 
-// RegisterInternal registers the endpoints for other cloud services.
+// RegisterInternal registers the endpoints for other cloud services. Their
+// handlers don't authenticate the caller: api's router must require an
+// allow-listed Kubernetes ServiceAccount (huemie-lib/k8sauth, see main.go).
 func (app WebApp) RegisterInternal(api huma.API) {
 	huma.Post(api, prefix+"/internal/consumption/consume", app.Consume, func(o *huma.Operation) {
 		o.Description = "Consumes a Feature for a Group. Refused with 409 Conflict (with allowance and consumed in the body) if it would exceed the Group's allowance."
 		o.Errors = append(o.Errors, consumption.RefusedStatus)
 	})
 	huma.Post(api, prefix+"/internal/consumption/release", app.Release)
-}
-
-// ParseTokenList splits a comma-separated config value into the currently
-// valid service tokens.
-func ParseTokenList(raw string) []string {
-	var out []string
-	for _, t := range strings.Split(raw, ",") {
-		if t = strings.TrimSpace(t); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 // ---- Authentication and authorization ----
@@ -139,18 +126,6 @@ func (app WebApp) requirePlatformAdmin(ctx context.Context, authHeader string) (
 		return 0, huma.Error403Forbidden("platform admin required")
 	}
 	return userID, nil
-}
-
-func (app WebApp) checkServiceToken(authHeader string) error {
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		provided := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		for _, configured := range app.serviceTokens {
-			if subtle.ConstantTimeCompare([]byte(provided), []byte(configured)) == 1 {
-				return nil
-			}
-		}
-	}
-	return huma.Error401Unauthorized("invalid service token")
 }
 
 // ---- Errors ----

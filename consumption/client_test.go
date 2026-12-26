@@ -6,8 +6,19 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
+
+func tokenFile(t *testing.T, token string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 func TestClientConsume(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +39,7 @@ func TestClientConsume(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := NewClient(server.URL, "token").Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
+	resp, err := NewClient(server.URL, tokenFile(t, "token")).Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +56,7 @@ func TestClientConsumeRefused(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := NewClient(server.URL, "token").Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
+	_, err := NewClient(server.URL, tokenFile(t, "token")).Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
 	var refused *RefusedError
 	if !errors.As(err, &refused) || !IsRefused(err) || refused.Allowance != 1 || refused.Consumed != 1 {
 		t.Fatalf("expected a RefusedError, got %v", err)
@@ -59,7 +70,7 @@ func TestClientConsumeOtherConflictIsNotRefusal(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := NewClient(server.URL, "token").Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
+	_, err := NewClient(server.URL, tokenFile(t, "token")).Consume(context.Background(), ConsumeRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"})
 	if err == nil || IsRefused(err) {
 		t.Fatalf("expected a plain error, got %v", err)
 	}
@@ -74,8 +85,31 @@ func TestClientReleaseError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := NewClient(server.URL, "wrong").Release(context.Background(), ReleaseRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"}); err == nil {
+	if err := NewClient(server.URL, tokenFile(t, "wrong")).Release(context.Background(), ReleaseRequest{GroupID: 3, Feature: FeatureCloudConnectExposeOnCloud, Distinguisher: "12"}); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestClientRereadsTokenFile(t *testing.T) {
+	var got []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+	}))
+	defer server.Close()
+
+	path := tokenFile(t, "first\n")
+	client := NewClient(server.URL, path)
+	if err := client.Release(context.Background(), ReleaseRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("rotated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Release(context.Background(), ReleaseRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "Bearer first" || got[1] != "Bearer rotated" {
+		t.Fatalf("unexpected Authorization headers %q", got)
 	}
 }
 
