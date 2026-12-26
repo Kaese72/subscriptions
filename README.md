@@ -1,0 +1,366 @@
+# Subscriptions
+
+This service keeps track of **Subscriptions**, allowances and **Consumption** in the Humi cloud,
+and answers whether a **Group** may consume more of a **Feature**.
+
+The system consists of
+
+* [Subscriptions](#subscriptions-1): what a **Group** is allowed, and when
+* [Combined Allowances](#combined-allowances): what a **Group** is allowed on a given day
+* [Consumption](#consumption): what a **Group** is actually using
+* [Bundles](#bundles): the templates **Subscriptions** are created from
+
+## Dates
+
+All dates are dates, not timestamps, and a day is a UTC day. Start and end dates are both
+inclusive: the end date is the last day a **Subscription** is *Active*.
+
+## Features
+
+A **Feature** is a known text string (an enum in this service). Every **Feature** is a count: on/off
+features don't exist for now.
+
+| Feature | Counts | Distinguisher | Consumed by |
+|---|---|---|---|
+| `cloud-connect-expose-on-cloud` | appliances exposed on the cloud through a cloud-connect server instance | appliance ID | *not part of this service's first version* |
+
+Making the consuming services call *Consume* and *Release* is done separately, per **Feature**.
+
+## Subscriptions
+
+A **Subscription** is assigned to a **Group**, not to **Users**. A **Subscription** consists of
+
+* One **Feature**
+* Start date
+* End date
+* Allowance (how many of the **Feature** it provides)
+* Grace period (number of days after the end date the **Subscription** is in its **Grace Period**)
+* Grace period cancellation date (set when the **Grace Period** is cancelled early)
+* The **Bundle Instance** it was created from
+
+**Subscriptions** are never modified directly, by users or administrators. They are created and
+deactivated through **Bundle Instances** (see [Bundles](#bundles)).
+
+### Subscription Status
+
+The *status* of a **Subscription** is calculated from the other fields, never stored.
+
+* *Future*: before the start date
+* *Active*: from the start date to the end date
+* *Grace Period*: after the end date, until the grace period has passed or was cancelled.
+  A **Subscription** with a grace period of 0 never enters this status.
+* *Expired*: after the **Grace Period**
+
+### Grace Period
+
+To avoid cutting off access by surprise, a **Subscription** that ends doesn't stop counting
+immediately. During its **Grace Period** its allowance counts exactly like an *Active* allowance.
+
+A daily job checks every **Subscription** in its **Grace Period**. If the **Group**'s
+**Consumption** of the **Feature** fits within the allowance it would have without that
+**Subscription**, the **Grace Period** is cancelled (the grace period cancellation date is
+recorded) and the **Subscription** *expires*. Otherwise it stays in its **Grace Period** until the
+grace period has passed.
+
+The **Group Members** should eventually be warned while a **Subscription** is in its
+**Grace Period**. This waits for a notification system, which doesn't exist yet.
+
+## Combined Allowances
+
+Whether a **Group** may consume is never checked against a single **Subscription**, but against its
+**Combined Allowances**. They are per **Group**, **Feature** and day, and consist of
+
+* Active Allowance: the sum over **Subscriptions** that are *Active* that day
+* Grace Period Allowance: the sum over **Subscriptions** in their **Grace Period** that day
+* Cancelled Grace Period Allowance: the sum over **Subscriptions** whose **Grace Period** was
+  cancelled before or on that day
+
+The allowance a **Group** has for a **Feature** on a given day is the *Active Allowance* plus the
+*Grace Period Allowance*. New and existing **Consumption** are treated the same.
+
+A **Group** without **Subscriptions** has an allowance of 0 for every **Feature**. That is the
+case for new **Groups** and for **Groups** whose **Subscriptions** have all expired.
+
+**Combined Allowances** are calculated from the **Subscriptions** when they are needed, not stored.
+A **Group** has only a handful of **Subscriptions**, so this is a few indexed queries, and there is
+no derived state to keep in sync when **Subscriptions** are created, deactivated or have their
+**Grace Period** cancelled. A cache can be added later if it shows up as a hotspot.
+
+## Consumption
+
+**Consumption** records what a **Group** is actually using of a **Feature**. A **Consumption**
+consists of
+
+* **Feature**
+* **Group**
+* Quantity (generally 1). Fixed once recorded: to change it, release and consume again.
+* Distinguisher (the thing that consumes the allowance, e.g. an appliance ID)
+
+`(Feature, Group, Distinguisher)` is unique.
+
+**Consumption** is written by the service that owns the consuming thing, through internal
+endpoints. Other services never enforce limits themselves, and they never read **Subscriptions** or
+**Combined Allowances** to decide. They ask to consume, and this service answers OK or not OK. All
+the allowance logic stays in this service.
+
+* *Consume*: if the distinguisher is already recorded, answers OK and changes nothing, even if the
+  **Group** is over its allowance. Otherwise it checks the request against today's
+  **Combined Allowances** and records it in the same transaction, or refuses it if it would exceed
+  the allowance. The check and the record happen under a lock per **Group** and **Feature**, so
+  two concurrent requests can't both take the last unit of allowance.
+* *Release*: removes the record when the thing goes away (e.g. the appliance is deleted).
+  Releasing something that isn't recorded succeeds.
+
+The distinguisher is often only known once the thing exists (e.g. an auto-increment appliance ID),
+so the owning service:
+
+1. Creates the thing in a local transaction, without committing.
+2. Calls *Consume*. If it is refused, it rolls back.
+3. Commits. If the commit fails, it calls *Release*.
+
+A crash between a successful *Consume* and the commit leaves an orphaned **Consumption** record.
+This is accepted for now: an administrator can list and delete **Consumption** records.
+
+### Over the allowance
+
+A **Group** can end up consuming more than its allowance, e.g. when a **Subscription** expires.
+Then only new distinguishers are refused; everything already consumed keeps working. Revoking
+existing **Consumption** will be designed later.
+
+## Bundles
+
+A **Bundle** is a template for creating a set of **Subscriptions**. Each "purchase" of a **Bundle**
+creates a **Bundle Instance** and its **Subscriptions**.
+
+A **Bundle** consists of
+
+* Name
+* A list of **Features**, each with an allowance
+* Duration, in days
+* Grace period, in days
+* Maximum number of *Active* **Bundle Instances** per **Group** (unlimited if not set). A
+  **Bundle Instance** counts as *Active* while its **Subscriptions** are *Active*; *Future*
+  instances and instances in their **Grace Period** don't count.
+* Whether it can be purchased
+
+A **Bundle Instance** consists of
+
+* The **Bundle** it came from
+* The **Group** it belongs to
+* Start date, chosen when purchasing. It may be in the past, so the **Subscriptions** are
+  *Active* immediately, or in the future, e.g. to continue after a **Subscription** that is about
+  to end. There is no limit in either direction.
+* Who purchased it, and when
+* That the terms were accepted (a boolean for now)
+* Who deactivated it, and when, if it was deactivated
+
+Purchasing creates one **Subscription** per **Feature** in the **Bundle**, with the start date of
+the **Bundle Instance**, an end date of start date + duration - 1 (the end date is inclusive), and
+the **Bundle**'s grace period. After that nothing is inherited: the link to the **Bundle** only records where the
+**Bundle Instance** came from.
+
+There is no automatic renewal: a **Group** purchases again.
+
+Payment is out of scope. "Purchasing" means accepting the terms of a **Bundle**. Free tiers are
+ordinary **Bundles** set up by an administrator.
+
+### Administrator actions on Bundles
+
+* Create **Bundles**.
+* Edit and delete a **Bundle**, but only while no **Bundle Instance** references it.
+* Once a **Bundle Instance** references it, only mark it as not purchasable (or purchasable
+  again).
+* Deactivate **Bundle Instances** (see below).
+* List and delete **Consumption** records, to clean up orphans.
+
+Administrators can't create **Bundle Instances** for a **Group** themselves for now.
+
+### Group actions on Bundles
+
+Any **Group** admin (the owner is always an admin) can
+
+* Purchase a **Bundle** for the **Group**, accepting its terms and choosing the start date. This
+  is refused if the **Bundle** isn't purchasable, or if the **Group** would have more than the
+  maximum number of *Active* **Bundle Instances** of it on any day.
+* Deactivate a **Bundle Instance** of the **Group**.
+
+### Deactivating a Bundle Instance
+
+Administrators and **Group** admins deactivate the same way. Deactivating ends all the
+**Subscriptions** of the **Bundle Instance**: the end date becomes yesterday, so they stop being
+*Active* today. The one deactivating chooses the grace period, counted from the day of
+deactivation, from 0 up to however many days keep the **Grace Period** within the original end
+date plus grace period. A **Subscription** already in its **Grace Period** can have it shortened
+the same way, but not extended.
+
+A **Bundle Instance** deactivated before or on its start date *expires* immediately: its
+**Subscriptions** never become *Active* and get no **Grace Period**. (An end date before the start
+date is how this is recorded.)
+
+A **Bundle Instance** can be deactivated once.
+
+# Architecture overview
+
+* Written in Go
+* Uses the same HTTP server tools as the other Humi microservices (huma)
+* Runs as multiple instances
+* Has its own database, database user and secret (see `huemie-gitops-base/cloud/base/`)
+* Sends events via RabbitMQ once there are events to send
+* The daily job runs as a Kubernetes CronJob, using the same binary in a separate mode, so only
+  one copy runs regardless of the number of instances. It is idempotent, so running it twice
+  does no harm.
+* Platform administrators are checked live against cloud-user-registry, like appliance-registry
+  does. **Group** admin rights are also checked against cloud-user-registry (see
+  [Group admins](#group-admins)).
+* Every change that depends on a **Group**'s allowances (*Consume*, *Release*, purchasing,
+  deactivating, cancelling **Grace Periods**) runs in a transaction holding a lock on that
+  **Group**'s row in `groupLocks`, so two instances can't both hand out the last unit of
+  allowance.
+* **Group** deletion isn't handled yet. A soft-deletion mechanism with a background cleanup job is
+  planned for later.
+* Health probes on their own port via `huemie-lib/health` (`/livez` never checks MariaDB,
+  `/readyz` does), and telemetry via `huemie-lib/telemetry`.
+* No audit log for now, beyond what the data itself records (who purchased and deactivated a
+  **Bundle Instance**, and when a **Grace Period** was cancelled).
+
+## Group admins
+
+Purchasing and deactivating require the caller to be a member and an admin of the **Group** in
+their use token, checked live on every request:
+
+* Membership: cloud-user-registry's internal
+  `/cloud-user-registry/v0/internal/groups/{groupId}/members/{userId}`, with this service's
+  service token.
+* Admin: cloud-user-registry's internal endpoints don't say whether a member is an admin, so this
+  service asks its public `/cloud-user-registry/v0/groups/current` with the user's own token
+  (in-cluster, at `user-registry.public-base-url`). Once cloud-user-registry's internal member
+  endpoint also returns the admin flag, this second call can go.
+
+Reading (bundles, the **Group**'s **Bundle Instances**, allowances) only requires a valid use
+token; the **Group** is the one in the token.
+
+## Caller package
+
+The service publishes a small public Go package with the request and response types of the
+internal endpoints, and a client for *Consume* and *Release*. Services that consume a **Feature**
+use it instead of defining their own types, and it includes the **Feature** names.
+
+It is kept deliberately small and stable: every change to it means tagging this service and
+bumping every caller.
+
+It lives in `consumption/` (`github.com/Kaese72/subscriptions/consumption`):
+
+```go
+client := consumption.NewClient("http://subscription-service:8081", serviceToken)
+resp, err := client.Consume(ctx, consumption.ConsumeRequest{
+	GroupID:       groupID,
+	Feature:       consumption.FeatureCloudConnectExposeOnCloud,
+	Distinguisher: strconv.FormatInt(applianceID, 10),
+})
+if consumption.IsRefused(err) {
+	// Over the allowance: don't create the thing.
+} else if err != nil {
+	// The question couldn't be answered.
+}
+```
+
+## Endpoints
+
+HTTP endpoints are formatted as `/subscription-service/vX/...`, where `vX` is bumped when we need
+to make backwards incompatible changes (starting at `v0`). The prefix is chosen so it can't collide
+with a cloud-ui page: the cloud ingress routes by path prefix, and everything else goes to
+cloud-ui.
+
+* User endpoints: `/subscription-service/v0/...`
+* Admin endpoints: `/subscription-service/v0/admin/...`
+* Internal endpoints (*Consume*, *Release*): served on a separate internal-only listener that the
+  ingress never routes, like cloud-user-registry's port 8081, and authenticated with service
+  tokens.
+
+Renaming the other services' endpoints to the same `-service` scheme is planned for later.
+
+The conventions follow the other cloud services (appliance-registry, cloud-user-registry), even
+though they differ from device-store's and will likely be aligned later:
+
+* JSON fields are camelCase (`groupId`, `startDate`).
+* List endpoints filter with plain query parameters (e.g. `?groupId=12&status=active`), not
+  device-store's JSON `filters`/`sort` parameters.
+* OpenAPI and docs are served at `/subscription-service/openapi` and `/subscription-service/docs`,
+  without auth.
+* List endpoints are not paginated, like the other cloud services.
+* Dates are `YYYY-MM-DD` strings, in UTC.
+
+### User endpoints (port 8080, use token)
+
+All act on the **Group** in the caller's use token.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/subscription-service/v0/features` | Known **Features** |
+| GET | `/subscription-service/v0/bundles` | Purchasable **Bundles** |
+| GET | `/subscription-service/v0/bundle-instances` | The **Group**'s **Bundle Instances**, with their **Subscriptions** and statuses |
+| POST | `/subscription-service/v0/bundle-instances` | Purchase: `{bundleId, startDate, termsAccepted}`. **Group** admins only |
+| GET | `/subscription-service/v0/bundle-instances/{id}` | One **Bundle Instance** |
+| POST | `/subscription-service/v0/bundle-instances/{id}/deactivate` | Deactivate: `{graceDays}`. **Group** admins only |
+| GET | `/subscription-service/v0/allowances?date=` | **Combined Allowances** and **Consumption** per **Feature** (default today) |
+
+### Admin endpoints (port 8080, use token of a platform admin)
+
+| Method | Path | |
+|---|---|---|
+| GET, POST | `/subscription-service/v0/admin/bundles` | List (with `inUse`) and create **Bundles** |
+| GET, PUT, DELETE | `/subscription-service/v0/admin/bundles/{id}` | Get, replace and delete; 409 once in use |
+| PUT | `/subscription-service/v0/admin/bundles/{id}/purchasable` | `{purchasable}`, allowed any time |
+| GET | `/subscription-service/v0/admin/bundle-instances?groupId=&bundleId=` | **Bundle Instances** of every **Group** |
+| POST | `/subscription-service/v0/admin/bundle-instances/{id}/deactivate` | Deactivate any **Group**'s **Bundle Instance** |
+| GET | `/subscription-service/v0/admin/groups/{groupId}/allowances?date=` | A **Group**'s **Combined Allowances** |
+| GET | `/subscription-service/v0/admin/consumption?groupId=&feature=` | **Consumption** records |
+| DELETE | `/subscription-service/v0/admin/consumption?groupId=&feature=&distinguisher=` | Delete one (orphan cleanup) |
+
+### Internal endpoints (port 8081, service token)
+
+| Method | Path | |
+|---|---|---|
+| POST | `/subscription-service/v0/internal/consumption/consume` | *Consume*: `{groupId, feature, distinguisher, quantity?}` → `{alreadyConsumed, allowance, consumed}` |
+| POST | `/subscription-service/v0/internal/consumption/release` | *Release*: `{groupId, feature, distinguisher}` |
+
+A refused *Consume* is a `409 Conflict`, with a problem JSON body that also carries the
+**Group**'s `allowance` and what it has `consumed`.
+
+# Running
+
+One binary, two modes:
+
+* `subscription-service api`: the public listener (`PORT`, 8080), the internal listener
+  (`INTERNAL_PORT`, 8081) and health probes (8090: `/livez`, `/readyz`). This is the image's
+  default command.
+* `subscription-service daily-job`: cancels unneeded **Grace Periods** for today, then exits.
+  Meant for a Kubernetes CronJob shortly after midnight UTC; it only needs the database settings.
+
+Database migrations are applied by the migrater image (`Dockerfile.migrater`, Flyway) from
+`migrations/`.
+
+## Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_HOST` | | required |
+| `DATABASE_PORT` | `3306` | |
+| `DATABASE_USER` | | |
+| `DATABASE_PASSWORD` | | |
+| `DATABASE_DATABASE` | `subscriptions` | |
+| `AUTH_USE_TOKEN_RSA_PUBLIC_KEY_PATH` | | api: cloud-user-registry's public key |
+| `AUTH_SERVICE_TOKENS` | | api: comma-separated tokens accepted on the internal listener |
+| `USER_REGISTRY_BASE_URL` | `http://cloud-user-registry:8081` | api: its internal listener |
+| `USER_REGISTRY_PUBLIC_BASE_URL` | `http://cloud-user-registry:8080` | api: its public listener |
+| `USER_REGISTRY_SERVICE_TOKEN` | | api: one of cloud-user-registry's `auth.service-tokens` |
+| `PORT` | `8080` | |
+| `INTERNAL_PORT` | `8081` | |
+
+## Development
+
+```sh
+go test -short ./...   # unit and HTTP tests
+go test ./...          # also the MariaDB integration tests (needs Docker)
+go build -o subscription-service .
+```
