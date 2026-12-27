@@ -33,7 +33,7 @@ func (e *env) svc() Service {
 func (e *env) bundle(allowance int, durationDays int, graceDays int, max *int) persistence.Bundle {
 	e.t.Helper()
 	b, err := e.store.CreateBundle(context.Background(), persistence.BundleInput{
-		Name: "test", DurationDays: durationDays, GraceDays: graceDays, MaxActiveInstancesPerGroup: max, Purchasable: true,
+		Name: "test", DurationDays: durationDays, GraceDays: graceDays, MaxActiveInstancesPerGroup: max, Purchasable: true, Renewable: true,
 		Features: []persistence.BundleFeature{{Feature: feature, Allowance: allowance}},
 	})
 	if err != nil {
@@ -44,7 +44,12 @@ func (e *env) bundle(allowance int, durationDays int, graceDays int, max *int) p
 
 func (e *env) purchase(groupID int64, bundleID int64, start dates.Date) persistence.BundleInstance {
 	e.t.Helper()
-	bi, err := e.svc().Purchase(context.Background(), groupID, 100, bundleID, start, true)
+	return e.purchaseRenewing(groupID, bundleID, start, false)
+}
+
+func (e *env) purchaseRenewing(groupID int64, bundleID int64, start dates.Date, autoRenew bool) persistence.BundleInstance {
+	e.t.Helper()
+	bi, err := e.svc().Purchase(context.Background(), groupID, 100, bundleID, start, true, autoRenew)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -79,6 +84,47 @@ func (e *env) allowance(groupID int64) FeatureAllowance {
 	}
 	e.t.Fatal("feature missing from allowances")
 	return FeatureAllowance{}
+}
+
+// get rereads a Bundle Instance.
+func (e *env) get(id int64) persistence.BundleInstance {
+	e.t.Helper()
+	bi, err := e.store.GetBundleInstance(context.Background(), id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return bi
+}
+
+// end is the end date of a Bundle Instance, which all its Subscriptions share.
+func end(bi persistence.BundleInstance) dates.Date {
+	return bi.Subscriptions[0].EndDate
+}
+
+// eventTypes lists the types in a Bundle Instance's history, oldest first.
+func (e *env) eventTypes(id int64) []persistence.EventType {
+	e.t.Helper()
+	events, err := e.svc().History(context.Background(), id, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := make([]persistence.EventType, 0, len(events))
+	for _, ev := range events {
+		out = append(out, ev.Type)
+	}
+	return out
+}
+
+func sameTypes(got []persistence.EventType, want ...persistence.EventType) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 var groupCounter int64
@@ -200,7 +246,7 @@ func TestIntegration(t *testing.T) {
 		e.purchase(g, b.ID, e.today) // the 15th to the 24th
 
 		var conflict ConflictError
-		if _, err := e.svc().Purchase(context.Background(), g, 100, b.ID, e.today.AddDays(9), true); !errors.As(err, &conflict) {
+		if _, err := e.svc().Purchase(context.Background(), g, 100, b.ID, e.today.AddDays(9), true, false); !errors.As(err, &conflict) {
 			t.Fatalf("overlapping purchase should be refused, got %v", err)
 		}
 		// Back to back is fine, even though the first is then in its Grace
@@ -235,7 +281,7 @@ func TestIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		var conflict ConflictError
-		if _, err := e.svc().Purchase(ctx, g, 100, used.ID, e.today, true); !errors.As(err, &conflict) {
+		if _, err := e.svc().Purchase(ctx, g, 100, used.ID, e.today, true, false); !errors.As(err, &conflict) {
 			t.Fatalf("not purchasable, got %v", err)
 		}
 	})
@@ -282,6 +328,198 @@ func TestIntegration(t *testing.T) {
 		}
 		if s := bi.Subscriptions[0]; s.StatusOn(e.today) != domain.StatusExpired || s.StatusOn(e.today.AddDays(5)) != domain.StatusExpired {
 			t.Fatalf("future instance should expire immediately: %+v", s)
+		}
+	})
+
+	t.Run("renew by hand", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		g := group()
+		b := e.bundle(2, 10, 5, nil)
+
+		bi := e.purchase(g, b.ID, e.today) // the 15th to the 24th
+		renewed, err := e.svc().Renew(ctx, bi.ID, &g, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !end(renewed).Equal(e.today.AddDays(19)) {
+			t.Fatalf("should be extended by one period from the end date: %+v", renewed.Subscriptions[0])
+		}
+		// Renewing again long before the end adds another period.
+		if renewed, err = e.svc().Renew(ctx, bi.ID, &g, 100); err != nil || !end(renewed).Equal(e.today.AddDays(29)) {
+			t.Fatalf("got %+v %v", renewed.Subscriptions, err)
+		}
+		if got := e.eventTypes(bi.ID); !sameTypes(got, persistence.EventPurchased, persistence.EventRenewed, persistence.EventRenewed) {
+			t.Fatalf("history %v", got)
+		}
+		other := group()
+		if _, err := e.svc().Renew(ctx, bi.ID, &other, 100); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("another group's instance should not be found, got %v", err)
+		}
+		if _, err := e.svc().History(ctx, bi.ID, &other); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("another group's history should not be found, got %v", err)
+		}
+	})
+
+	t.Run("renew during the grace period keeps the periods back to back", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		g := group()
+		b := e.bundle(1, 10, 5, nil)
+		bi := e.purchase(g, b.ID, e.today.AddDays(-12)) // ended 3 days ago
+		if domain.InstanceStatus(bi.Subscriptions, e.today) != domain.StatusGracePeriod {
+			t.Fatalf("setup: %+v", bi.Subscriptions[0])
+		}
+		renewed, err := e.svc().Renew(ctx, bi.ID, &g, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !end(renewed).Equal(e.today.AddDays(7)) || renewed.Subscriptions[0].StatusOn(e.today) != domain.StatusActive {
+			t.Fatalf("got %+v", renewed.Subscriptions[0])
+		}
+	})
+
+	t.Run("what can't be renewed", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		g := group()
+		b := e.bundle(1, 10, 2, nil)
+		var conflict ConflictError
+
+		future := e.purchase(g, b.ID, e.today.AddDays(3))
+		if _, err := e.svc().Renew(ctx, future.ID, &g, 100); !errors.As(err, &conflict) {
+			t.Fatalf("future: got %v", err)
+		}
+		expired := e.purchase(g, b.ID, e.today.AddDays(-20))
+		if _, err := e.svc().Renew(ctx, expired.ID, &g, 100); !errors.As(err, &conflict) {
+			t.Fatalf("expired: got %v", err)
+		}
+		deactivated := e.purchase(g, b.ID, e.today.AddDays(-2))
+		if _, err := e.svc().Deactivate(ctx, deactivated.ID, &g, 100, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc().Renew(ctx, deactivated.ID, &g, 100); !errors.As(err, &conflict) {
+			t.Fatalf("deactivated: got %v", err)
+		}
+
+		active := e.purchase(g, b.ID, e.today)
+		if err := e.store.SetBundleRenewable(ctx, b.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc().Renew(ctx, active.ID, &g, 100); !errors.As(err, &conflict) {
+			t.Fatalf("not renewable: got %v", err)
+		}
+		if _, err := e.svc().SetAutoRenew(ctx, active.ID, &g, 100, true); !errors.As(err, &conflict) {
+			t.Fatalf("auto-renew of a bundle that can't be renewed: got %v", err)
+		}
+		if _, err := e.svc().Purchase(ctx, g, 100, b.ID, e.today, true, true); !errors.As(err, &conflict) {
+			t.Fatalf("purchase with auto-renew of a bundle that can't be renewed: got %v", err)
+		}
+		// Not purchasable any more doesn't stop renewal.
+		if err := e.store.SetBundleRenewable(ctx, b.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.store.SetBundlePurchasable(ctx, b.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc().Renew(ctx, active.ID, &g, 100); err != nil {
+			t.Fatalf("renewing doesn't need purchasable: %v", err)
+		}
+	})
+
+	t.Run("renewal respects max active instances", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		g := group()
+		b := e.bundle(1, 10, 0, intPtr(1))
+		first := e.purchase(g, b.ID, e.today)              // the 15th to the 24th
+		second := e.purchase(g, b.ID, e.today.AddDays(10)) // the 25th to July 4th
+		var conflict ConflictError
+		if _, err := e.svc().Renew(ctx, first.ID, &g, 100); !errors.As(err, &conflict) {
+			t.Fatalf("would overlap the next instance, got %v", err)
+		}
+		// Once it has started, the last instance can be renewed.
+		e.today = e.today.AddDays(12)
+		if _, err := e.svc().Renew(ctx, second.ID, &g, 100); err != nil {
+			t.Fatalf("the last instance can be renewed: %v", err)
+		}
+	})
+
+	t.Run("auto-renew", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		g := group()
+		b := e.bundle(1, 10, 5, nil)
+		bi := e.purchaseRenewing(g, b.ID, e.today, true) // ends the 24th
+		if !bi.AutoRenew {
+			t.Fatal("auto-renew not stored")
+		}
+
+		// Other subtests' instances share the database, so check this one
+		// rather than the counts.
+		e.today = dates.New(2026, 6, 20) // 4 days before the end: not yet
+		if _, _, err := e.svc().RenewDue(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		if !end(e.get(bi.ID)).Equal(dates.New(2026, 6, 24)) {
+			t.Fatal("renewed too early")
+		}
+		e.today = dates.New(2026, 6, 21) // 3 days before
+		if _, _, err := e.svc().RenewDue(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		if !end(e.get(bi.ID)).Equal(dates.New(2026, 7, 4)) {
+			t.Fatalf("should be renewed: %+v", e.get(bi.ID).Subscriptions[0])
+		}
+		if _, _, err := e.svc().RenewDue(ctx, 3); err != nil || !end(e.get(bi.ID)).Equal(dates.New(2026, 7, 4)) {
+			t.Fatalf("second run should change nothing: %v", err)
+		}
+
+		// A missed run is caught up during the grace period.
+		e.today = dates.New(2026, 7, 6)
+		if _, _, err := e.svc().RenewDue(ctx, 3); err != nil || !end(e.get(bi.ID)).Equal(dates.New(2026, 7, 14)) {
+			t.Fatalf("should be renewed during grace: %+v %v", e.get(bi.ID).Subscriptions[0], err)
+		}
+
+		// Once the bundle can't be renewed, the renewal is skipped and
+		// recorded once.
+		if err := e.store.SetBundleRenewable(ctx, b.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		e.today = dates.New(2026, 7, 12)
+		for i := 0; i < 2; i++ {
+			if _, _, err := e.svc().RenewDue(ctx, 3); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !end(e.get(bi.ID)).Equal(dates.New(2026, 7, 14)) {
+			t.Fatal("should not be renewed")
+		}
+		want := []persistence.EventType{persistence.EventPurchased, persistence.EventRenewed, persistence.EventRenewed, persistence.EventRenewalSkipped}
+		if got := e.eventTypes(bi.ID); !sameTypes(got, want...) {
+			t.Fatalf("history %v, want %v", got, want)
+		}
+
+		// Switching off is recorded; deactivating switches it off too.
+		if err := e.store.SetBundleRenewable(ctx, b.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if bi, err := e.svc().SetAutoRenew(ctx, bi.ID, &g, 100, false); err != nil || bi.AutoRenew {
+			t.Fatalf("got %v %v", bi.AutoRenew, err)
+		}
+		if _, _, err := e.svc().RenewDue(ctx, 3); err != nil || !end(e.get(bi.ID)).Equal(dates.New(2026, 7, 14)) {
+			t.Fatalf("switched off, should not be renewed: %v", err)
+		}
+		if _, err := e.svc().SetAutoRenew(ctx, bi.ID, &g, 100, true); err != nil {
+			t.Fatal(err)
+		}
+		deactivated, err := e.svc().Deactivate(ctx, bi.ID, &g, 100, 0)
+		if err != nil || deactivated.AutoRenew {
+			t.Fatalf("deactivating should switch off auto-renew: %v %v", deactivated.AutoRenew, err)
+		}
+		want = append(want, persistence.EventAutoRenewDisabled, persistence.EventAutoRenewEnabled, persistence.EventDeactivated)
+		if got := e.eventTypes(bi.ID); !sameTypes(got, want...) {
+			t.Fatalf("history %v, want %v", got, want)
 		}
 	})
 

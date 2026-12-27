@@ -166,8 +166,9 @@ func ValidateBundle(in persistence.BundleInput) error {
 // ---- Bundle Instances ----
 
 // Purchase creates a Bundle Instance of bundleID for groupID, starting on
-// start, and its Subscriptions.
-func (s Service) Purchase(ctx context.Context, groupID int64, userID int64, bundleID int64, start dates.Date, termsAccepted bool) (persistence.BundleInstance, error) {
+// start, and its Subscriptions. With autoRenew, the daily job renews it
+// shortly before it ends.
+func (s Service) Purchase(ctx context.Context, groupID int64, userID int64, bundleID int64, start dates.Date, termsAccepted bool, autoRenew bool) (persistence.BundleInstance, error) {
 	if !termsAccepted {
 		return persistence.BundleInstance{}, InvalidError{Msg: "the terms must be accepted"}
 	}
@@ -183,21 +184,15 @@ func (s Service) Purchase(ctx context.Context, groupID int64, userID int64, bund
 		if !bundle.Purchasable {
 			return ConflictError{Msg: "the bundle can not be purchased"}
 		}
+		if autoRenew && !bundle.Renewable {
+			return ConflictError{Msg: "the bundle can not be renewed, so it can't renew automatically"}
+		}
 		end := start.AddDays(bundle.DurationDays - 1)
-		if bundle.MaxActiveInstancesPerGroup != nil {
-			instances, err := tx.BundleInstances(ctx, bundleID)
+		if refusal, err := checkMaxActive(ctx, tx, bundle, 0, domain.Interval{Start: start, End: end}); err != nil || refusal != "" {
 			if err != nil {
 				return err
 			}
-			var intervals []domain.Interval
-			for _, bi := range instances {
-				if interval, ok := domain.ActiveInterval(bi.Subscriptions); ok {
-					intervals = append(intervals, interval)
-				}
-			}
-			if domain.MaxOverlap(domain.Interval{Start: start, End: end}, intervals)+1 > *bundle.MaxActiveInstancesPerGroup {
-				return ConflictError{Msg: fmt.Sprintf("a group can have at most %d active instances of this bundle at a time", *bundle.MaxActiveInstancesPerGroup)}
-			}
+			return ConflictError{Msg: refusal}
 		}
 		subs := make([]domain.Subscription, 0, len(bundle.Features))
 		for _, f := range bundle.Features {
@@ -205,19 +200,22 @@ func (s Service) Purchase(ctx context.Context, groupID int64, userID int64, bund
 				GroupID:   groupID,
 				Feature:   f.Feature,
 				Allowance: f.Allowance,
-				StartDate: start,
-				EndDate:   end,
-				GraceDays: bundle.GraceDays,
 			})
 		}
 		id, err = tx.CreateBundleInstance(ctx, persistence.NewBundleInstance{
 			BundleID:      bundleID,
 			GroupID:       groupID,
 			StartDate:     start,
+			EndDate:       end,
+			GraceDays:     bundle.GraceDays,
 			PurchasedBy:   userID,
 			TermsAccepted: termsAccepted,
+			AutoRenew:     autoRenew,
 		}, subs)
-		return err
+		if err != nil {
+			return err
+		}
+		return tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: id, Type: persistence.EventPurchased, UserID: &userID, EndDate: &end, AutoRenew: &autoRenew})
 	})
 	if err != nil {
 		return persistence.BundleInstance{}, err
@@ -230,15 +228,9 @@ func (s Service) Purchase(ctx context.Context, groupID int64, userID int64, bund
 // to that Group (a Group admin); without, it may belong to any (a platform
 // admin).
 func (s Service) Deactivate(ctx context.Context, instanceID int64, onlyGroupID *int64, userID int64, graceDays int) (persistence.BundleInstance, error) {
-	existing, err := s.store.GetBundleInstance(ctx, instanceID)
+	existing, err := s.getOwned(ctx, instanceID, onlyGroupID)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return persistence.BundleInstance{}, ErrNotFound
-		}
 		return persistence.BundleInstance{}, err
-	}
-	if onlyGroupID != nil && existing.GroupID != *onlyGroupID {
-		return persistence.BundleInstance{}, ErrNotFound
 	}
 	today := s.Today()
 	err = s.store.InGroupTx(ctx, existing.GroupID, func(tx persistence.GroupTx) error {
@@ -249,13 +241,12 @@ func (s Service) Deactivate(ctx context.Context, instanceID int64, onlyGroupID *
 		if bi.DeactivatedAt != nil {
 			return ConflictError{Msg: "the bundle instance is already deactivated"}
 		}
-		type change struct {
-			id   int64
-			plan domain.Deactivation
-		}
-		var changes []change
+		// Every Subscription has the instance's dates, so the plan of any one
+		// that hasn't expired applies to the whole instance. If all have
+		// expired, nothing changes.
+		var plan *domain.Deactivation
 		for _, sub := range bi.Subscriptions {
-			plan, changed, err := domain.PlanDeactivation(sub, today, graceDays)
+			p, changed, err := domain.PlanDeactivation(sub, today, graceDays)
 			if err != nil {
 				var tooLong domain.GraceTooLongError
 				if errors.As(err, &tooLong) {
@@ -264,20 +255,206 @@ func (s Service) Deactivate(ctx context.Context, instanceID int64, onlyGroupID *
 				return err
 			}
 			if changed {
-				changes = append(changes, change{id: sub.ID, plan: plan})
+				plan = &p
+				break
 			}
 		}
-		for _, c := range changes {
-			if err := tx.UpdateSubscriptionDates(ctx, c.id, c.plan.EndDate, c.plan.GraceDays); err != nil {
+		if plan != nil {
+			if err := tx.UpdateBundleInstanceDates(ctx, instanceID, plan.EndDate, plan.GraceDays); err != nil {
 				return err
 			}
 		}
-		return tx.MarkBundleInstanceDeactivated(ctx, instanceID, userID)
+		if err := tx.MarkBundleInstanceDeactivated(ctx, instanceID, userID); err != nil {
+			return err
+		}
+		event := persistence.NewEvent{BundleInstanceID: instanceID, Type: persistence.EventDeactivated, UserID: &userID}
+		if plan != nil {
+			event.EndDate, event.GraceDays = &plan.EndDate, &plan.GraceDays
+		}
+		return tx.AddEvent(ctx, event)
 	})
 	if err != nil {
 		return persistence.BundleInstance{}, err
 	}
 	return s.store.GetBundleInstance(ctx, instanceID)
+}
+
+// getOwned reads a Bundle Instance. With onlyGroupID set, it must belong to
+// that Group (a Group admin or member); without, it may belong to any (a
+// platform admin). One of another Group is reported as ErrNotFound.
+func (s Service) getOwned(ctx context.Context, instanceID int64, onlyGroupID *int64) (persistence.BundleInstance, error) {
+	bi, err := s.store.GetBundleInstance(ctx, instanceID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return persistence.BundleInstance{}, ErrNotFound
+		}
+		return persistence.BundleInstance{}, err
+	}
+	if onlyGroupID != nil && bi.GroupID != *onlyGroupID {
+		return persistence.BundleInstance{}, ErrNotFound
+	}
+	return bi, nil
+}
+
+// checkMaxActive returns why a Bundle Instance (excludeID, or 0 for a new
+// one) being Active during within would exceed the Bundle's maximum number of
+// Active Bundle Instances per Group, or "" if it wouldn't.
+func checkMaxActive(ctx context.Context, tx persistence.GroupTx, bundle persistence.Bundle, excludeID int64, within domain.Interval) (string, error) {
+	if bundle.MaxActiveInstancesPerGroup == nil {
+		return "", nil
+	}
+	instances, err := tx.BundleInstances(ctx, bundle.ID)
+	if err != nil {
+		return "", err
+	}
+	var intervals []domain.Interval
+	for _, bi := range instances {
+		if bi.ID == excludeID {
+			continue
+		}
+		if interval, ok := domain.ActiveInterval(bi.Subscriptions); ok {
+			intervals = append(intervals, interval)
+		}
+	}
+	if domain.MaxOverlap(within, intervals)+1 > *bundle.MaxActiveInstancesPerGroup {
+		return fmt.Sprintf("a group can have at most %d active instances of this bundle at a time", *bundle.MaxActiveInstancesPerGroup), nil
+	}
+	return "", nil
+}
+
+// ---- Renewal ----
+
+// renewal is the outcome of trying to renew a Bundle Instance: either it was
+// extended from oldEnd to newEnd, or refusal says why it can't be.
+type renewal struct {
+	oldEnd  dates.Date
+	newEnd  dates.Date
+	refusal string
+}
+
+// renewInTx renews bi by one period of its Bundle, if it can be renewed. A
+// refusal is not an error: nothing has been written.
+func renewInTx(ctx context.Context, tx persistence.GroupTx, bi persistence.BundleInstance, today dates.Date) (renewal, error) {
+	interval, ok := domain.ActiveInterval(bi.Subscriptions)
+	if !ok {
+		return renewal{refusal: "it never became active, so it can't be renewed"}, nil
+	}
+	r := renewal{oldEnd: interval.End}
+	if bi.DeactivatedAt != nil {
+		r.refusal = "it has been deactivated, so it can't be renewed"
+		return r, nil
+	}
+	if st := domain.InstanceStatus(bi.Subscriptions, today); st != domain.StatusActive && st != domain.StatusGracePeriod {
+		r.refusal = "only an active bundle instance, or one in its grace period, can be renewed"
+		return r, nil
+	}
+	bundle, err := tx.GetBundle(ctx, bi.BundleID)
+	if err != nil {
+		return renewal{}, err
+	}
+	if !bundle.Renewable {
+		r.refusal = "the bundle can not be renewed"
+		return r, nil
+	}
+	r.newEnd = r.oldEnd.AddDays(bundle.DurationDays)
+	refusal, err := checkMaxActive(ctx, tx, bundle, bi.ID, domain.Interval{Start: r.oldEnd.AddDays(1), End: r.newEnd})
+	if err != nil || refusal != "" {
+		r.refusal = refusal
+		return r, err
+	}
+	extended, err := tx.ExtendBundleInstance(ctx, bi.ID, r.oldEnd, r.newEnd)
+	if err != nil {
+		return renewal{}, err
+	}
+	if !extended {
+		// Can't happen under the Group's lock, but never extend twice.
+		return renewal{}, fmt.Errorf("bundle instance %d no longer ends on %s", bi.ID, r.oldEnd)
+	}
+	return r, nil
+}
+
+// Renew renews a Bundle Instance by hand, adding one period of its Bundle to
+// its end date. See getOwned for onlyGroupID.
+func (s Service) Renew(ctx context.Context, instanceID int64, onlyGroupID *int64, userID int64) (persistence.BundleInstance, error) {
+	existing, err := s.getOwned(ctx, instanceID, onlyGroupID)
+	if err != nil {
+		return persistence.BundleInstance{}, err
+	}
+	today := s.Today()
+	err = s.store.InGroupTx(ctx, existing.GroupID, func(tx persistence.GroupTx) error {
+		bi, err := tx.GetBundleInstance(ctx, instanceID)
+		if err != nil {
+			return err
+		}
+		r, err := renewInTx(ctx, tx, bi, today)
+		if err != nil {
+			return err
+		}
+		if r.refusal != "" {
+			return ConflictError{Msg: r.refusal}
+		}
+		return tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: instanceID, Type: persistence.EventRenewed, UserID: &userID, PreviousEndDate: &r.oldEnd, EndDate: &r.newEnd})
+	})
+	if err != nil {
+		return persistence.BundleInstance{}, err
+	}
+	return s.store.GetBundleInstance(ctx, instanceID)
+}
+
+// SetAutoRenew switches automatic renewal of a Bundle Instance on or off,
+// until it has expired or been deactivated. It can only be switched on if the
+// Bundle can be renewed. See getOwned for onlyGroupID.
+func (s Service) SetAutoRenew(ctx context.Context, instanceID int64, onlyGroupID *int64, userID int64, autoRenew bool) (persistence.BundleInstance, error) {
+	existing, err := s.getOwned(ctx, instanceID, onlyGroupID)
+	if err != nil {
+		return persistence.BundleInstance{}, err
+	}
+	today := s.Today()
+	err = s.store.InGroupTx(ctx, existing.GroupID, func(tx persistence.GroupTx) error {
+		bi, err := tx.GetBundleInstance(ctx, instanceID)
+		if err != nil {
+			return err
+		}
+		if bi.AutoRenew == autoRenew {
+			return nil
+		}
+		if bi.DeactivatedAt != nil {
+			return ConflictError{Msg: "the bundle instance has been deactivated"}
+		}
+		if domain.InstanceStatus(bi.Subscriptions, today) == domain.StatusExpired {
+			return ConflictError{Msg: "the bundle instance has expired"}
+		}
+		if autoRenew {
+			bundle, err := tx.GetBundle(ctx, bi.BundleID)
+			if err != nil {
+				return err
+			}
+			if !bundle.Renewable {
+				return ConflictError{Msg: "the bundle can not be renewed"}
+			}
+		}
+		if err := tx.SetAutoRenew(ctx, instanceID, autoRenew); err != nil {
+			return err
+		}
+		eventType := persistence.EventAutoRenewDisabled
+		if autoRenew {
+			eventType = persistence.EventAutoRenewEnabled
+		}
+		return tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: instanceID, Type: eventType, UserID: &userID})
+	})
+	if err != nil {
+		return persistence.BundleInstance{}, err
+	}
+	return s.store.GetBundleInstance(ctx, instanceID)
+}
+
+// History returns a Bundle Instance's history, oldest first. See getOwned
+// for onlyGroupID.
+func (s Service) History(ctx context.Context, instanceID int64, onlyGroupID *int64) ([]persistence.Event, error) {
+	if _, err := s.getOwned(ctx, instanceID, onlyGroupID); err != nil {
+		return nil, err
+	}
+	return s.store.ListEvents(ctx, instanceID)
 }
 
 // ---- Allowances ----
@@ -319,6 +496,73 @@ func (s Service) Allowances(ctx context.Context, groupID int64, day dates.Date) 
 }
 
 // ---- Daily job ----
+
+// RenewDue renews every Bundle Instance that renews automatically and ends
+// within daysBefore days, or has ended but is still in its Grace Period. One
+// that can't be renewed is skipped, recorded once per end date in its
+// history. Running it twice in a day changes nothing the second time. It
+// continues past a failing Bundle Instance and returns the first error.
+func (s Service) RenewDue(ctx context.Context, daysBefore int) (renewed int, skipped int, err error) {
+	today := s.Today()
+	lastEnd := today.AddDays(daysBefore)
+	refs, err := s.store.InstancesDueForRenewal(ctx, today, lastEnd)
+	if err != nil {
+		return 0, 0, err
+	}
+	var firstErr error
+	for _, ref := range refs {
+		wasRenewed, wasSkipped, err := s.renewDue(ctx, ref, today, lastEnd)
+		if wasRenewed {
+			renewed++
+		}
+		if wasSkipped {
+			skipped++
+		}
+		if err != nil {
+			logging.ErrorErr(err, ctx, map[string]interface{}{"bundleInstanceId": ref.ID, "groupId": ref.GroupID})
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return renewed, skipped, firstErr
+}
+
+func (s Service) renewDue(ctx context.Context, ref persistence.InstanceRef, today dates.Date, lastEnd dates.Date) (renewed bool, skipped bool, err error) {
+	err = s.store.InGroupTx(ctx, ref.GroupID, func(tx persistence.GroupTx) error {
+		renewed, skipped = false, false
+		bi, err := tx.GetBundleInstance(ctx, ref.ID)
+		if err != nil {
+			return err
+		}
+		// Recheck under the lock: it may have been switched off, deactivated
+		// or renewed meanwhile.
+		if !bi.AutoRenew {
+			return nil
+		}
+		if interval, ok := domain.ActiveInterval(bi.Subscriptions); !ok || interval.End.After(lastEnd) {
+			return nil
+		}
+		r, err := renewInTx(ctx, tx, bi, today)
+		if err != nil {
+			return err
+		}
+		if r.refusal == "" {
+			renewed = true
+			return tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: bi.ID, Type: persistence.EventRenewed, PreviousEndDate: &r.oldEnd, EndDate: &r.newEnd})
+		}
+		recorded, err := tx.RenewalSkipRecorded(ctx, bi.ID, r.oldEnd)
+		if err != nil || recorded {
+			return err
+		}
+		skipped = true
+		return tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: bi.ID, Type: persistence.EventRenewalSkipped, EndDate: &r.oldEnd, Reason: &r.refusal})
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return renewed, skipped, nil
+}
 
 // CancelUnneededGracePeriods cancels, as of today, the Grace Period of every
 // Subscription the Group doesn't need: its Consumption of the Feature fits
@@ -374,6 +618,10 @@ func (s Service) cancelUnneededGracePeriods(ctx context.Context, pair persistenc
 				continue
 			}
 			if err := tx.CancelGracePeriod(ctx, subs[i].ID, today); err != nil {
+				return err
+			}
+			feature := pair.Feature
+			if err := tx.AddEvent(ctx, persistence.NewEvent{BundleInstanceID: subs[i].BundleInstanceID, Type: persistence.EventGracePeriodCancelled, Feature: &feature}); err != nil {
 				return err
 			}
 			cancelled++

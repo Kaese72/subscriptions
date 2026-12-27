@@ -85,6 +85,16 @@ func TestPurchaseRequiresGroupAdmin(t *testing.T) {
 	}
 }
 
+func TestRenewalRequiresGroupAdmin(t *testing.T) {
+	api, _, auth := setup(t, fakeUsers{member: true, groupAdmin: false})
+	if resp := api.Post(prefix+"/bundle-instances/5/renew", auth, map[string]interface{}{}); resp.Code != http.StatusForbidden {
+		t.Fatalf("renew: got %d: %s", resp.Code, resp.Body.String())
+	}
+	if resp := api.Put(prefix+"/bundle-instances/5/auto-renew", auth, map[string]interface{}{"autoRenew": true}); resp.Code != http.StatusForbidden {
+		t.Fatalf("auto-renew: got %d: %s", resp.Code, resp.Body.String())
+	}
+}
+
 func TestPurchaseTermsMustBeAccepted(t *testing.T) {
 	api, _, auth := setup(t, fakeUsers{member: true, groupAdmin: true})
 	resp := api.Post(prefix+"/bundle-instances", auth, map[string]interface{}{"bundleId": 1, "startDate": "2026-01-01", "termsAccepted": false})
@@ -95,7 +105,7 @@ func TestPurchaseTermsMustBeAccepted(t *testing.T) {
 
 func TestAdminEndpointsRequirePlatformAdmin(t *testing.T) {
 	api, _, auth := setup(t, fakeUsers{platformAdmin: false, member: true, groupAdmin: true})
-	for _, path := range []string{"/admin/bundles", "/admin/bundle-instances", "/admin/consumption", "/admin/groups/3/allowances"} {
+	for _, path := range []string{"/admin/bundles", "/admin/bundle-instances", "/admin/bundle-instances/5/history", "/admin/consumption", "/admin/groups/3/allowances"} {
 		if resp := api.Get(prefix+path, auth); resp.Code != http.StatusForbidden {
 			t.Fatalf("%s: got %d: %s", path, resp.Code, resp.Body.String())
 		}

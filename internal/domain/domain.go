@@ -104,7 +104,7 @@ func Combine(subs []Subscription, d dates.Date) CombinedAllowance {
 }
 
 // GraceTooLongError is returned when deactivating with a longer grace period
-// than the original end date plus grace period allows.
+// than the current end date plus grace period allows.
 type GraceTooLongError struct {
 	Max int
 }
@@ -128,8 +128,8 @@ type Deactivation struct {
 //     Period.
 //   - Active or in its Grace Period: it stops being Active today (the end date
 //     becomes yesterday, unless it ended earlier) and its Grace Period ends
-//     graceDays days after yesterday. That may not be later than the original
-//     end date plus grace period.
+//     graceDays days after yesterday. That may not be later than the current
+//     end date (including renewals) plus grace period.
 func PlanDeactivation(s Subscription, today dates.Date, graceDays int) (plan Deactivation, changed bool, err error) {
 	if graceDays < 0 {
 		return Deactivation{}, false, GraceTooLongError{Max: 0}

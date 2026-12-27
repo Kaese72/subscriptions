@@ -29,7 +29,8 @@ const usage = `usage: subscription-service <command>
 
 commands:
   api        Run the HTTP API (public and internal listeners)
-  daily-job  Cancel unneeded Grace Periods once, then exit
+  daily-job  Renew what renews automatically and cancel unneeded Grace
+             Periods once, then exit
 `
 
 // internalTrustedServiceAccountNames are the only Kubernetes ServiceAccounts
@@ -152,7 +153,18 @@ func runDailyJob() error {
 
 	ctx := context.Background()
 	svc := service.New(store, time.Now)
-	cancelled, err := svc.CancelUnneededGracePeriods(ctx)
-	logging.Info("daily job finished", ctx, map[string]interface{}{"day": svc.Today().String(), "gracePeriodsCancelled": cancelled})
-	return err
+	// Renew first: a Grace Period that a renewal would extend must not be
+	// cancelled first, which would expire the Bundle Instance.
+	renewed, skipped, renewErr := svc.RenewDue(ctx, config.Loaded.RenewDaysBefore)
+	cancelled, cancelErr := svc.CancelUnneededGracePeriods(ctx)
+	logging.Info("daily job finished", ctx, map[string]interface{}{
+		"day":                   svc.Today().String(),
+		"renewed":               renewed,
+		"renewalsSkipped":       skipped,
+		"gracePeriodsCancelled": cancelled,
+	})
+	if renewErr != nil {
+		return renewErr
+	}
+	return cancelErr
 }

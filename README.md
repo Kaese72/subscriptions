@@ -38,8 +38,13 @@ A **Subscription** is assigned to a **Group**, not to **Users**. A **Subscriptio
 * Grace period cancellation date (set when the **Grace Period** is cancelled early)
 * The **Bundle Instance** it was created from
 
-**Subscriptions** are never modified directly, by users or administrators. They are created and
-deactivated through **Bundle Instances** (see [Bundles](#bundles)).
+The start date, end date and grace period are those of the **Bundle Instance**: they are stored
+once, on the **Bundle Instance**, and are always the same for all of its **Subscriptions**. Only
+the grace period cancellation date is per **Subscription**, because a **Grace Period** is cancelled
+per **Feature**.
+
+**Subscriptions** are never modified directly, by users or administrators. They are created,
+renewed and deactivated through **Bundle Instances** (see [Bundles](#bundles)).
 
 ### Subscription Status
 
@@ -56,7 +61,9 @@ The *status* of a **Subscription** is calculated from the other fields, never st
 To avoid cutting off access by surprise, a **Subscription** that ends doesn't stop counting
 immediately. During its **Grace Period** its allowance counts exactly like an *Active* allowance.
 
-A daily job checks every **Subscription** in its **Grace Period**. If the **Group**'s
+A daily job checks every **Subscription** in its **Grace Period**, after renewing the **Bundle
+Instances** that renew automatically (see [Renewing](#renewing-a-bundle-instance)), so a
+**Grace Period** is never cancelled just before a renewal would have extended it. If the **Group**'s
 **Consumption** of the **Feature** fits within the allowance it would have without that
 **Subscription**, the **Grace Period** is cancelled (the grace period cancellation date is
 recorded) and the **Subscription** *expires*. Otherwise it stays in its **Grace Period** until the
@@ -142,6 +149,8 @@ A **Bundle** consists of
   **Bundle Instance** counts as *Active* while its **Subscriptions** are *Active*; *Future*
   instances and instances in their **Grace Period** don't count.
 * Whether it can be purchased
+* Whether its **Bundle Instances** can be renewed (on by default). Turn it off for e.g. a free
+  trial, which would otherwise never end.
 
 A **Bundle Instance** consists of
 
@@ -153,13 +162,16 @@ A **Bundle Instance** consists of
 * Who purchased it, and when
 * That the terms were accepted (a boolean for now)
 * Who deactivated it, and when, if it was deactivated
+* Whether it renews automatically (off unless chosen when purchasing; can be switched later)
+* Its [history](#bundle-instance-history)
 
-Purchasing creates one **Subscription** per **Feature** in the **Bundle**, with the start date of
-the **Bundle Instance**, an end date of start date + duration - 1 (the end date is inclusive), and
-the **Bundle**'s grace period. After that nothing is inherited: the link to the **Bundle** only records where the
+Purchasing gives the **Bundle Instance** an end date of start date + duration - 1 (the end date
+is inclusive) and the **Bundle**'s grace period, and creates one **Subscription** per **Feature**
+in the **Bundle**. After that nothing is inherited: the link to the **Bundle** only records where the
 **Bundle Instance** came from.
 
-There is no automatic renewal: a **Group** purchases again.
+A **Bundle Instance** can be renewed while it is *Active* or in its **Grace Period** (see
+[Renewing](#renewing-a-bundle-instance)). Once it has *expired*, the **Group** purchases again.
 
 Payment is out of scope. "Purchasing" means accepting the terms of a **Bundle**. Free tiers are
 ordinary **Bundles** set up by an administrator.
@@ -168,8 +180,8 @@ ordinary **Bundles** set up by an administrator.
 
 * Create **Bundles**.
 * Edit and delete a **Bundle**, but only while no **Bundle Instance** references it.
-* Once a **Bundle Instance** references it, only mark it as not purchasable (or purchasable
-  again).
+* Once a **Bundle Instance** references it, only mark it as purchasable or not, and renewable or
+  not. Both can be changed at any time. Retiring a **Bundle** completely means turning off both.
 * Deactivate **Bundle Instances** (see below).
 * List and delete **Consumption** records, to clean up orphans.
 
@@ -181,23 +193,71 @@ Any **Group** admin (the owner is always an admin) can
 
 * Purchase a **Bundle** for the **Group**, accepting its terms and choosing the start date. This
   is refused if the **Bundle** isn't purchasable, or if the **Group** would have more than the
-  maximum number of *Active* **Bundle Instances** of it on any day.
+  maximum number of *Active* **Bundle Instances** of it on any day. Automatic renewal can be
+  switched on while purchasing; it is off unless chosen.
+* Renew ("extend") a **Bundle Instance** of the **Group** by hand.
+* Switch automatic renewal of a **Bundle Instance** on or off, until it has *expired* or been
+  deactivated.
 * Deactivate a **Bundle Instance** of the **Group**.
+
+### Renewing a Bundle Instance
+
+Renewing extends the existing **Bundle Instance**; it doesn't create a new one.
+
+* Every **Subscription** of the **Bundle Instance** gets the same new end date: the current end
+  date + the **Bundle**'s duration. It counts from the current end date, not from today, so the
+  periods stay back to back even when renewing during the **Grace Period**. The **Grace Period**
+  moves along to after the new end date.
+* Only a **Bundle Instance** that is *Active* or in its **Grace Period** can be renewed. *Future*,
+  *expired* (including a **Grace Period** the daily job cancelled) and deactivated instances can't.
+* The **Bundle** must still be renewable. It doesn't need to be purchasable: that only concerns new
+  purchases.
+* The added days are checked against the maximum number of *Active* **Bundle Instances**, like a
+  purchase.
+* Renewing is the same operation whether a **Group** admin does it by hand or the daily job does it
+  automatically. A **Group** admin may renew at any time while it is renewable, also long before
+  the end date, adding another period each time.
+* The daily job renews a **Bundle Instance** that renews automatically once its end date is a few
+  days away (`RENEW_DAYS_BEFORE`, 3 by default), or has passed but it is still in its **Grace
+  Period**, which serves as the window to retry in if a run fails. Running it twice does no
+  harm: it only extends an instance whose end date is still the one it read.
+* When an automatic renewal can't be made (the **Bundle** isn't renewable any more, or the maximum
+  would be exceeded), it is skipped and recorded in the [history](#bundle-instance-history). The
+  instance then runs out normally. The skip is recorded once per end date, not every day.
+
+Payment being out of scope, a renewal is free. Once payment exists, each renewal is the point to
+charge.
 
 ### Deactivating a Bundle Instance
 
 Administrators and **Group** admins deactivate the same way. Deactivating ends all the
 **Subscriptions** of the **Bundle Instance**: the end date becomes yesterday, so they stop being
 *Active* today. The one deactivating chooses the grace period, counted from the day of
-deactivation, from 0 up to however many days keep the **Grace Period** within the original end
-date plus grace period. A **Subscription** already in its **Grace Period** can have it shortened
-the same way, but not extended.
+deactivation, from 0 up to however many days keep the **Grace Period** within the current end
+date (including any renewals) plus grace period. A **Subscription** already in its **Grace Period**
+can have it shortened the same way, but not extended. Deactivating also switches off automatic
+renewal, and a deactivated **Bundle Instance** can't be renewed.
 
 A **Bundle Instance** deactivated before or on its start date *expires* immediately: its
 **Subscriptions** never become *Active* and get no **Grace Period**. (An end date before the start
 date is how this is recorded.)
 
 A **Bundle Instance** can be deactivated once.
+
+### Bundle Instance history
+
+Every action on a **Bundle Instance** is recorded as an entry in its history, which **Group**
+members and administrators can read:
+
+* Purchased (start date, end date, whether it renews automatically)
+* Automatic renewal switched on or off
+* Renewed, by hand or automatically (previous and new end date)
+* Automatic renewal skipped (the end date it was for, and why)
+* Deactivated (new end date and grace period)
+* **Grace Period** cancelled by the daily job
+
+Each entry records when it happened and who did it: a **User**, or the daily job. Entries are
+never changed or deleted.
 
 # Architecture overview
 
@@ -222,8 +282,9 @@ A **Bundle Instance** can be deactivated once.
   planned for later.
 * Health probes on their own port via `huemie-lib/health` (`/livez` never checks MariaDB,
   `/readyz` does), and telemetry via `huemie-lib/telemetry`.
-* No audit log for now, beyond what the data itself records (who purchased and deactivated a
-  **Bundle Instance**, and when a **Grace Period** was cancelled).
+* Every action on a **Bundle Instance** is recorded in its
+  [history](#bundle-instance-history). There is no other audit log, e.g. of refused *Consume*
+  calls.
 
 ## Group admins
 
@@ -306,8 +367,11 @@ All act on the **Group** in the caller's use token.
 | GET | `/subscription-service/v0/features` | Known **Features** |
 | GET | `/subscription-service/v0/bundles` | Purchasable **Bundles** |
 | GET | `/subscription-service/v0/bundle-instances` | The **Group**'s **Bundle Instances**, with their **Subscriptions** and statuses |
-| POST | `/subscription-service/v0/bundle-instances` | Purchase: `{bundleId, startDate, termsAccepted}`. **Group** admins only |
+| POST | `/subscription-service/v0/bundle-instances` | Purchase: `{bundleId, startDate, termsAccepted, autoRenew}` (`autoRenew` optional, default false). **Group** admins only |
 | GET | `/subscription-service/v0/bundle-instances/{id}` | One **Bundle Instance** |
+| POST | `/subscription-service/v0/bundle-instances/{id}/renew` | Renew by hand, adding one period. **Group** admins only |
+| PUT | `/subscription-service/v0/bundle-instances/{id}/auto-renew` | `{autoRenew}`. **Group** admins only |
+| GET | `/subscription-service/v0/bundle-instances/{id}/history` | The instance's [history](#bundle-instance-history), oldest first |
 | POST | `/subscription-service/v0/bundle-instances/{id}/deactivate` | Deactivate: `{graceDays}`. **Group** admins only |
 | GET | `/subscription-service/v0/allowances?date=` | **Combined Allowances** and **Consumption** per **Feature** (default today) |
 
@@ -318,7 +382,9 @@ All act on the **Group** in the caller's use token.
 | GET, POST | `/subscription-service/v0/admin/bundles` | List (with `inUse`) and create **Bundles** |
 | GET, PUT, DELETE | `/subscription-service/v0/admin/bundles/{id}` | Get, replace and delete; 409 once in use |
 | PUT | `/subscription-service/v0/admin/bundles/{id}/purchasable` | `{purchasable}`, allowed any time |
+| PUT | `/subscription-service/v0/admin/bundles/{id}/renewable` | `{renewable}`, allowed any time |
 | GET | `/subscription-service/v0/admin/bundle-instances?groupId=&bundleId=` | **Bundle Instances** of every **Group** |
+| GET | `/subscription-service/v0/admin/bundle-instances/{id}/history` | Any **Group**'s instance history |
 | POST | `/subscription-service/v0/admin/bundle-instances/{id}/deactivate` | Deactivate any **Group**'s **Bundle Instance** |
 | GET | `/subscription-service/v0/admin/groups/{groupId}/allowances?date=` | A **Group**'s **Combined Allowances** |
 | GET | `/subscription-service/v0/admin/consumption?groupId=&feature=` | **Consumption** records |
@@ -365,6 +431,7 @@ Database migrations are applied by the migrater image (`Dockerfile.migrater`, Fl
 | `INTERNAL_TOKEN_AUDIENCE` | `humi-subscription-service-internal` | api: audience callers' ServiceAccount tokens must be issued for |
 | `KUBERNETES_APISERVER_PROXY_URL` | | api: HTTP CONNECT proxy to reach the Kubernetes API through |
 | `DEBUG_NAMESPACE` | | api: local development only, the namespace callers must be in when not running in a pod |
+| `RENEW_DAYS_BEFORE` | `3` | daily-job: how many days before its end date a **Bundle Instance** that renews automatically is renewed |
 
 ## Development
 

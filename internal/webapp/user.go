@@ -110,7 +110,7 @@ func (app WebApp) Purchase(ctx context.Context, input *struct {
 	if err != nil {
 		return nil, huma.Error422UnprocessableEntity(err.Error())
 	}
-	bi, err := app.service.Purchase(ctx, groupID, userID, input.Body.BundleID, start, input.Body.TermsAccepted)
+	bi, err := app.service.Purchase(ctx, groupID, userID, input.Body.BundleID, start, input.Body.TermsAccepted, input.Body.AutoRenew)
 	if err != nil {
 		return nil, toHumaError(ctx, err, "bundle not found", "failed to purchase bundle")
 	}
@@ -139,6 +139,70 @@ func (app WebApp) Deactivate(ctx context.Context, input *struct {
 	return &struct {
 		Body restmodels.BundleInstanceResponse
 	}{Body: toInstanceResponse(bi, app.service.Today())}, nil
+}
+
+// Renew renews a Bundle Instance of the caller's current Group by hand,
+// adding one period. Only Group admins may.
+func (app WebApp) Renew(ctx context.Context, input *struct {
+	Authorization string `header:"Authorization"`
+	InstanceID    int64  `path:"instanceId"`
+}) (*struct {
+	Body restmodels.BundleInstanceResponse
+}, error) {
+	userID, groupID, err := app.requireGroupAdmin(ctx, input.Authorization)
+	if err != nil {
+		return nil, err
+	}
+	bi, err := app.service.Renew(ctx, input.InstanceID, &groupID, userID)
+	if err != nil {
+		return nil, toHumaError(ctx, err, "bundle instance not found", "failed to renew bundle instance")
+	}
+	return &struct {
+		Body restmodels.BundleInstanceResponse
+	}{Body: toInstanceResponse(bi, app.service.Today())}, nil
+}
+
+// SetAutoRenew switches automatic renewal of a Bundle Instance of the
+// caller's current Group on or off. Only Group admins may.
+func (app WebApp) SetAutoRenew(ctx context.Context, input *struct {
+	Authorization string `header:"Authorization"`
+	InstanceID    int64  `path:"instanceId"`
+	Body          restmodels.SetAutoRenewRequest
+}) (*struct {
+	Body restmodels.BundleInstanceResponse
+}, error) {
+	userID, groupID, err := app.requireGroupAdmin(ctx, input.Authorization)
+	if err != nil {
+		return nil, err
+	}
+	bi, err := app.service.SetAutoRenew(ctx, input.InstanceID, &groupID, userID, input.Body.AutoRenew)
+	if err != nil {
+		return nil, toHumaError(ctx, err, "bundle instance not found", "failed to update bundle instance")
+	}
+	return &struct {
+		Body restmodels.BundleInstanceResponse
+	}{Body: toInstanceResponse(bi, app.service.Today())}, nil
+}
+
+// GetHistory returns the history of a Bundle Instance of the caller's
+// current Group, oldest first.
+func (app WebApp) GetHistory(ctx context.Context, input *struct {
+	Authorization string `header:"Authorization"`
+	InstanceID    int64  `path:"instanceId"`
+}) (*struct {
+	Body []restmodels.HistoryEntryResponse
+}, error) {
+	_, groupID, err := app.authenticate(input.Authorization)
+	if err != nil {
+		return nil, err
+	}
+	events, err := app.service.History(ctx, input.InstanceID, &groupID)
+	if err != nil {
+		return nil, toHumaError(ctx, err, "bundle instance not found", "failed to get bundle instance history")
+	}
+	return &struct {
+		Body []restmodels.HistoryEntryResponse
+	}{Body: toHistoryResponses(events)}, nil
 }
 
 // GetAllowances returns the Combined Allowances and Consumption of the

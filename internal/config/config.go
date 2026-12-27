@@ -111,6 +111,9 @@ type Config struct {
 	Internal     InternalConfig     `json:"internal" mapstructure:"internal"`
 	Kubernetes   KubernetesConfig   `json:"kubernetes" mapstructure:"kubernetes"`
 	Debug        DebugConfig        `json:"debug" mapstructure:"debug"`
+	// RenewDaysBefore is how many days before its end date the daily job
+	// renews a Bundle Instance that renews automatically.
+	RenewDaysBefore int `json:"renew-days-before" mapstructure:"renew-days-before"`
 }
 
 // ValidateAPI validates what the api mode needs.
@@ -127,9 +130,12 @@ func (conf Config) ValidateAPI() error {
 	return conf.UserRegistry.Validate()
 }
 
-// ValidateDailyJob validates what the daily-job mode needs: only the
-// database.
+// ValidateDailyJob validates what the daily-job mode needs: the database and
+// when to renew.
 func (conf Config) ValidateDailyJob() error {
+	if conf.RenewDaysBefore < 0 {
+		return errors.New("renew-days-before must not be negative")
+	}
 	return conf.Database.Validate()
 }
 
@@ -168,6 +174,9 @@ func init() {
 	viper.SetDefault("internal.token-audience", "humi-subscription-service-internal")
 
 	viper.BindEnv("kubernetes.apiserver-proxy-url")
+
+	viper.BindEnv("renew-days-before")
+	viper.SetDefault("renew-days-before", 3)
 
 	// Local-development-only override. Never set this in a real deployment --
 	// see DebugConfig.

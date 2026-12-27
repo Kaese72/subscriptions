@@ -63,13 +63,13 @@ func int64Args(ids []int64) []interface{} {
 
 // ---- Bundles ----
 
-const bundleColumns = `b.id, b.name, b.durationDays, b.graceDays, b.maxActiveInstancesPerGroup, b.purchasable, b.createdAt,
+const bundleColumns = `b.id, b.name, b.durationDays, b.graceDays, b.maxActiveInstancesPerGroup, b.purchasable, b.renewable, b.createdAt,
 	EXISTS (SELECT 1 FROM bundleInstances bi WHERE bi.bundleId = b.id)`
 
 func scanBundle(row scanner) (persistence.Bundle, error) {
 	var b persistence.Bundle
 	var max sql.NullInt64
-	if err := row.Scan(&b.ID, &b.Name, &b.DurationDays, &b.GraceDays, &max, &b.Purchasable, &b.CreatedAt, &b.InUse); err != nil {
+	if err := row.Scan(&b.ID, &b.Name, &b.DurationDays, &b.GraceDays, &max, &b.Purchasable, &b.Renewable, &b.CreatedAt, &b.InUse); err != nil {
 		return persistence.Bundle{}, err
 	}
 	if max.Valid {
@@ -141,8 +141,8 @@ func (m Persistence) CreateBundle(ctx context.Context, in persistence.BundleInpu
 		return persistence.Bundle{}, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO bundles (name, durationDays, graceDays, maxActiveInstancesPerGroup, purchasable) VALUES (?, ?, ?, ?, ?)`,
-		in.Name, in.DurationDays, in.GraceDays, maxArg(in.MaxActiveInstancesPerGroup), in.Purchasable)
+	result, err := tx.ExecContext(ctx, `INSERT INTO bundles (name, durationDays, graceDays, maxActiveInstancesPerGroup, purchasable, renewable) VALUES (?, ?, ?, ?, ?, ?)`,
+		in.Name, in.DurationDays, in.GraceDays, maxArg(in.MaxActiveInstancesPerGroup), in.Purchasable, in.Renewable)
 	if err != nil {
 		return persistence.Bundle{}, err
 	}
@@ -218,8 +218,8 @@ func (m Persistence) UpdateBundle(ctx context.Context, id int64, in persistence.
 	if err := lockUnusedBundle(ctx, tx, id); err != nil {
 		return persistence.Bundle{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE bundles SET name = ?, durationDays = ?, graceDays = ?, maxActiveInstancesPerGroup = ?, purchasable = ? WHERE id = ?`,
-		in.Name, in.DurationDays, in.GraceDays, maxArg(in.MaxActiveInstancesPerGroup), in.Purchasable, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE bundles SET name = ?, durationDays = ?, graceDays = ?, maxActiveInstancesPerGroup = ?, purchasable = ?, renewable = ? WHERE id = ?`,
+		in.Name, in.DurationDays, in.GraceDays, maxArg(in.MaxActiveInstancesPerGroup), in.Purchasable, in.Renewable, id); err != nil {
 		return persistence.Bundle{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM bundleFeatures WHERE bundleId = ?`, id); err != nil {
@@ -250,7 +250,15 @@ func (m Persistence) DeleteBundle(ctx context.Context, id int64) error {
 }
 
 func (m Persistence) SetBundlePurchasable(ctx context.Context, id int64, purchasable bool) error {
-	result, err := m.db.ExecContext(ctx, `UPDATE bundles SET purchasable = ? WHERE id = ?`, purchasable, id)
+	return m.setBundleFlag(ctx, id, `UPDATE bundles SET purchasable = ? WHERE id = ?`, purchasable)
+}
+
+func (m Persistence) SetBundleRenewable(ctx context.Context, id int64, renewable bool) error {
+	return m.setBundleFlag(ctx, id, `UPDATE bundles SET renewable = ? WHERE id = ?`, renewable)
+}
+
+func (m Persistence) setBundleFlag(ctx context.Context, id int64, query string, value bool) error {
+	result, err := m.db.ExecContext(ctx, query, value, id)
 	if err != nil {
 		return err
 	}
@@ -269,7 +277,9 @@ func (m Persistence) SetBundlePurchasable(ctx context.Context, id int64, purchas
 
 // ---- Subscriptions ----
 
-const subscriptionColumns = `id, bundleInstanceId, groupId, feature, allowance, startDate, endDate, graceDays, graceCancelledDate`
+// Subscriptions take their dates from their Bundle Instance.
+const subscriptionQuery = `SELECT s.id, s.bundleInstanceId, s.groupId, s.feature, s.allowance, bi.startDate, bi.endDate, bi.graceDays, s.graceCancelledDate
+	FROM subscriptions s JOIN bundleInstances bi ON bi.id = s.bundleInstanceId`
 
 func scanSubscription(row scanner) (domain.Subscription, error) {
 	var s domain.Subscription
@@ -288,7 +298,7 @@ func scanSubscription(row scanner) (domain.Subscription, error) {
 }
 
 func querySubscriptions(ctx context.Context, q querier, where string, args ...interface{}) ([]domain.Subscription, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+subscriptionColumns+` FROM subscriptions WHERE `+where+` ORDER BY id`, args...)
+	rows, err := q.QueryContext(ctx, subscriptionQuery+` WHERE `+where+` ORDER BY s.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -305,17 +315,18 @@ func querySubscriptions(ctx context.Context, q querier, where string, args ...in
 }
 
 func (m Persistence) ListSubscriptionsForGroup(ctx context.Context, groupID int64) ([]domain.Subscription, error) {
-	return querySubscriptions(ctx, m.db, `groupId = ?`, groupID)
+	return querySubscriptions(ctx, m.db, `s.groupId = ?`, groupID)
 }
 
 func (m Persistence) GroupFeaturesInGracePeriod(ctx context.Context, day dates.Date) ([]persistence.GroupFeature, error) {
 	d := day.String()
-	rows, err := m.db.QueryContext(ctx, `SELECT DISTINCT groupId, feature FROM subscriptions
-		WHERE endDate >= startDate
-		  AND endDate < ?
-		  AND DATE_ADD(endDate, INTERVAL graceDays DAY) >= ?
-		  AND (graceCancelledDate IS NULL OR graceCancelledDate > ?)
-		ORDER BY groupId, feature`, d, d, d)
+	rows, err := m.db.QueryContext(ctx, `SELECT DISTINCT s.groupId, s.feature FROM subscriptions s
+		JOIN bundleInstances bi ON bi.id = s.bundleInstanceId
+		WHERE bi.endDate >= bi.startDate
+		  AND bi.endDate < ?
+		  AND DATE_ADD(bi.endDate, INTERVAL bi.graceDays DAY) >= ?
+		  AND (s.graceCancelledDate IS NULL OR s.graceCancelledDate > ?)
+		ORDER BY s.groupId, s.feature`, d, d, d)
 	if err != nil {
 		return nil, err
 	}
@@ -333,18 +344,21 @@ func (m Persistence) GroupFeaturesInGracePeriod(ctx context.Context, day dates.D
 
 // ---- Bundle Instances ----
 
-const instanceQuery = `SELECT bi.id, bi.bundleId, b.name, bi.groupId, bi.startDate, bi.purchasedBy, bi.purchasedAt, bi.termsAccepted, bi.deactivatedBy, bi.deactivatedAt
+const instanceQuery = `SELECT bi.id, bi.bundleId, b.name, bi.groupId, bi.startDate, bi.endDate, bi.graceDays, bi.purchasedBy, bi.purchasedAt, bi.termsAccepted, bi.deactivatedBy, bi.deactivatedAt,
+		bi.autoRenew, b.renewable, b.durationDays
 	FROM bundleInstances bi JOIN bundles b ON b.id = bi.bundleId`
 
 func scanInstance(row scanner) (persistence.BundleInstance, error) {
 	var bi persistence.BundleInstance
-	var start time.Time
+	var start, end time.Time
 	var deactivatedBy sql.NullInt64
 	var deactivatedAt sql.NullTime
-	if err := row.Scan(&bi.ID, &bi.BundleID, &bi.BundleName, &bi.GroupID, &start, &bi.PurchasedBy, &bi.PurchasedAt, &bi.TermsAccepted, &deactivatedBy, &deactivatedAt); err != nil {
+	if err := row.Scan(&bi.ID, &bi.BundleID, &bi.BundleName, &bi.GroupID, &start, &end, &bi.GraceDays, &bi.PurchasedBy, &bi.PurchasedAt, &bi.TermsAccepted, &deactivatedBy, &deactivatedAt,
+		&bi.AutoRenew, &bi.BundleRenewable, &bi.BundleDurationDays); err != nil {
 		return persistence.BundleInstance{}, err
 	}
 	bi.StartDate = dates.Of(start)
+	bi.EndDate = dates.Of(end)
 	if deactivatedBy.Valid {
 		v := deactivatedBy.Int64
 		bi.DeactivatedBy = &v
@@ -384,7 +398,7 @@ func queryInstances(ctx context.Context, q querier, where string, args ...interf
 		ids[i] = bi.ID
 		index[bi.ID] = i
 	}
-	subs, err := querySubscriptions(ctx, q, `bundleInstanceId IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+	subs, err := querySubscriptions(ctx, q, `s.bundleInstanceId IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
 	if err != nil {
 		return nil, err
 	}
@@ -422,6 +436,93 @@ func (m Persistence) ListBundleInstances(ctx context.Context, filter persistence
 		args = append(args, filter.BundleID)
 	}
 	return queryInstances(ctx, m.db, where, args...)
+}
+
+func (m Persistence) InstancesDueForRenewal(ctx context.Context, today dates.Date, lastEndDate dates.Date) ([]persistence.InstanceRef, error) {
+	d := today.String()
+	rows, err := m.db.QueryContext(ctx, `SELECT DISTINCT bi.id, bi.groupId FROM bundleInstances bi
+		JOIN subscriptions s ON s.bundleInstanceId = bi.id
+		WHERE bi.autoRenew AND bi.deactivatedAt IS NULL
+		  AND bi.endDate >= bi.startDate
+		  AND bi.startDate <= ?
+		  AND bi.endDate <= ?
+		  AND DATE_ADD(bi.endDate, INTERVAL bi.graceDays DAY) >= ?
+		  AND (s.graceCancelledDate IS NULL OR s.graceCancelledDate > ? OR bi.endDate >= ?)
+		ORDER BY bi.id`, d, lastEndDate.String(), d, d, d)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []persistence.InstanceRef{}
+	for rows.Next() {
+		var ref persistence.InstanceRef
+		if err := rows.Scan(&ref.ID, &ref.GroupID); err != nil {
+			return nil, err
+		}
+		out = append(out, ref)
+	}
+	return out, rows.Err()
+}
+
+// ---- History ----
+
+func nullDate(d *dates.Date) interface{} {
+	if d == nil {
+		return nil
+	}
+	return d.String()
+}
+
+func (m Persistence) ListEvents(ctx context.Context, instanceID int64) ([]persistence.Event, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT id, bundleInstanceId, type, userId, occurredAt, previousEndDate, endDate, graceDays, autoRenew, feature, reason
+		FROM bundleInstanceEvents WHERE bundleInstanceId = ? ORDER BY id`, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []persistence.Event{}
+	for rows.Next() {
+		var e persistence.Event
+		var eventType string
+		var userID, graceDays sql.NullInt64
+		var previousEnd, end sql.NullTime
+		var autoRenew sql.NullBool
+		var feature, reason sql.NullString
+		if err := rows.Scan(&e.ID, &e.BundleInstanceID, &eventType, &userID, &e.OccurredAt, &previousEnd, &end, &graceDays, &autoRenew, &feature, &reason); err != nil {
+			return nil, err
+		}
+		e.Type = persistence.EventType(eventType)
+		if userID.Valid {
+			v := userID.Int64
+			e.UserID = &v
+		}
+		if previousEnd.Valid {
+			v := dates.Of(previousEnd.Time)
+			e.PreviousEndDate = &v
+		}
+		if end.Valid {
+			v := dates.Of(end.Time)
+			e.EndDate = &v
+		}
+		if graceDays.Valid {
+			v := int(graceDays.Int64)
+			e.GraceDays = &v
+		}
+		if autoRenew.Valid {
+			v := autoRenew.Bool
+			e.AutoRenew = &v
+		}
+		if feature.Valid {
+			v := feature.String
+			e.Feature = &v
+		}
+		if reason.Valid {
+			v := reason.String
+			e.Reason = &v
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // ---- Consumption ----
@@ -517,7 +618,7 @@ type groupTx struct {
 }
 
 func (g groupTx) Subscriptions(ctx context.Context, feature string) ([]domain.Subscription, error) {
-	return querySubscriptions(ctx, g.tx, `groupId = ? AND feature = ?`, g.groupID, feature)
+	return querySubscriptions(ctx, g.tx, `s.groupId = ? AND s.feature = ?`, g.groupID, feature)
 }
 
 func (g groupTx) ConsumptionTotal(ctx context.Context, feature string) (int, error) {
@@ -562,8 +663,8 @@ func (g groupTx) GetBundleInstance(ctx context.Context, id int64) (persistence.B
 }
 
 func (g groupTx) CreateBundleInstance(ctx context.Context, in persistence.NewBundleInstance, subs []domain.Subscription) (int64, error) {
-	result, err := g.tx.ExecContext(ctx, `INSERT INTO bundleInstances (bundleId, groupId, startDate, purchasedBy, termsAccepted) VALUES (?, ?, ?, ?, ?)`,
-		in.BundleID, g.groupID, in.StartDate.String(), in.PurchasedBy, in.TermsAccepted)
+	result, err := g.tx.ExecContext(ctx, `INSERT INTO bundleInstances (bundleId, groupId, startDate, endDate, graceDays, purchasedBy, termsAccepted, autoRenew) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.BundleID, g.groupID, in.StartDate.String(), in.EndDate.String(), in.GraceDays, in.PurchasedBy, in.TermsAccepted, in.AutoRenew)
 	if err != nil {
 		return 0, err
 	}
@@ -572,8 +673,8 @@ func (g groupTx) CreateBundleInstance(ctx context.Context, in persistence.NewBun
 		return 0, err
 	}
 	for _, s := range subs {
-		if _, err := g.tx.ExecContext(ctx, `INSERT INTO subscriptions (bundleInstanceId, groupId, feature, allowance, startDate, endDate, graceDays) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, g.groupID, s.Feature, s.Allowance, s.StartDate.String(), s.EndDate.String(), s.GraceDays); err != nil {
+		if _, err := g.tx.ExecContext(ctx, `INSERT INTO subscriptions (bundleInstanceId, groupId, feature, allowance) VALUES (?, ?, ?, ?)`,
+			id, g.groupID, s.Feature, s.Allowance); err != nil {
 			return 0, err
 		}
 	}
@@ -581,12 +682,47 @@ func (g groupTx) CreateBundleInstance(ctx context.Context, in persistence.NewBun
 }
 
 func (g groupTx) MarkBundleInstanceDeactivated(ctx context.Context, id int64, userID int64) error {
-	_, err := g.tx.ExecContext(ctx, `UPDATE bundleInstances SET deactivatedBy = ?, deactivatedAt = ? WHERE id = ? AND groupId = ?`, userID, time.Now().UTC(), id, g.groupID)
+	_, err := g.tx.ExecContext(ctx, `UPDATE bundleInstances SET deactivatedBy = ?, deactivatedAt = ?, autoRenew = FALSE WHERE id = ? AND groupId = ?`, userID, time.Now().UTC(), id, g.groupID)
 	return err
 }
 
-func (g groupTx) UpdateSubscriptionDates(ctx context.Context, id int64, endDate dates.Date, graceDays int) error {
-	_, err := g.tx.ExecContext(ctx, `UPDATE subscriptions SET endDate = ?, graceDays = ? WHERE id = ? AND groupId = ?`, endDate.String(), graceDays, id, g.groupID)
+func (g groupTx) SetAutoRenew(ctx context.Context, id int64, autoRenew bool) error {
+	_, err := g.tx.ExecContext(ctx, `UPDATE bundleInstances SET autoRenew = ? WHERE id = ? AND groupId = ?`, autoRenew, id, g.groupID)
+	return err
+}
+
+func (g groupTx) ExtendBundleInstance(ctx context.Context, id int64, oldEnd dates.Date, newEnd dates.Date) (bool, error) {
+	result, err := g.tx.ExecContext(ctx, `UPDATE bundleInstances SET endDate = ? WHERE id = ? AND groupId = ? AND endDate = ?`,
+		newEnd.String(), id, g.groupID, oldEnd.String())
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected == 0 {
+		return false, err
+	}
+	if _, err := g.tx.ExecContext(ctx, `UPDATE subscriptions SET graceCancelledDate = NULL WHERE bundleInstanceId = ? AND groupId = ?`, id, g.groupID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (g groupTx) AddEvent(ctx context.Context, e persistence.NewEvent) error {
+	_, err := g.tx.ExecContext(ctx, `INSERT INTO bundleInstanceEvents (bundleInstanceId, type, userId, previousEndDate, endDate, graceDays, autoRenew, feature, reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.BundleInstanceID, string(e.Type), e.UserID, nullDate(e.PreviousEndDate), nullDate(e.EndDate), e.GraceDays, e.AutoRenew, e.Feature, e.Reason)
+	return err
+}
+
+func (g groupTx) RenewalSkipRecorded(ctx context.Context, id int64, endDate dates.Date) (bool, error) {
+	var exists bool
+	err := g.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM bundleInstanceEvents WHERE bundleInstanceId = ? AND type = ? AND endDate = ?)`,
+		id, string(persistence.EventRenewalSkipped), endDate.String()).Scan(&exists)
+	return exists, err
+}
+
+func (g groupTx) UpdateBundleInstanceDates(ctx context.Context, id int64, endDate dates.Date, graceDays int) error {
+	_, err := g.tx.ExecContext(ctx, `UPDATE bundleInstances SET endDate = ?, graceDays = ? WHERE id = ? AND groupId = ?`, endDate.String(), graceDays, id, g.groupID)
 	return err
 }
 

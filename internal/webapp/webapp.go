@@ -46,6 +46,9 @@ func (app WebApp) Register(api huma.API) {
 	huma.Get(api, prefix+"/bundle-instances", app.ListBundleInstances)
 	huma.Post(api, prefix+"/bundle-instances", app.Purchase)
 	huma.Get(api, prefix+"/bundle-instances/{instanceId:[0-9]+}", app.GetBundleInstance)
+	huma.Post(api, prefix+"/bundle-instances/{instanceId:[0-9]+}/renew", app.Renew)
+	huma.Put(api, prefix+"/bundle-instances/{instanceId:[0-9]+}/auto-renew", app.SetAutoRenew)
+	huma.Get(api, prefix+"/bundle-instances/{instanceId:[0-9]+}/history", app.GetHistory)
 	huma.Post(api, prefix+"/bundle-instances/{instanceId:[0-9]+}/deactivate", app.Deactivate)
 	huma.Get(api, prefix+"/allowances", app.GetAllowances)
 
@@ -55,7 +58,9 @@ func (app WebApp) Register(api huma.API) {
 	huma.Put(api, prefix+"/admin/bundles/{bundleId:[0-9]+}", app.AdminUpdateBundle)
 	huma.Delete(api, prefix+"/admin/bundles/{bundleId:[0-9]+}", app.AdminDeleteBundle)
 	huma.Put(api, prefix+"/admin/bundles/{bundleId:[0-9]+}/purchasable", app.AdminSetPurchasable)
+	huma.Put(api, prefix+"/admin/bundles/{bundleId:[0-9]+}/renewable", app.AdminSetRenewable)
 	huma.Get(api, prefix+"/admin/bundle-instances", app.AdminListBundleInstances)
+	huma.Get(api, prefix+"/admin/bundle-instances/{instanceId:[0-9]+}/history", app.AdminGetHistory)
 	huma.Post(api, prefix+"/admin/bundle-instances/{instanceId:[0-9]+}/deactivate", app.AdminDeactivate)
 	huma.Get(api, prefix+"/admin/groups/{groupId:[0-9]+}/allowances", app.AdminGetAllowances)
 	huma.Get(api, prefix+"/admin/consumption", app.AdminListConsumption)
@@ -139,7 +144,7 @@ func toHumaError(ctx context.Context, err error, notFound string, failed string)
 	case errors.Is(err, service.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return huma.Error404NotFound(notFound)
 	case errors.Is(err, persistence.ErrBundleInUse):
-		return huma.Error409Conflict("the bundle is referenced by a bundle instance; it can only be marked as not purchasable")
+		return huma.Error409Conflict("the bundle is referenced by a bundle instance; only whether it is purchasable and renewable can be changed")
 	case errors.As(err, &conflict):
 		return huma.Error409Conflict(conflict.Msg)
 	case errors.As(err, &invalid):
@@ -177,7 +182,9 @@ func fromBundleRequest(in restmodels.BundleRequest) persistence.BundleInput {
 	for _, f := range in.Features {
 		features = append(features, persistence.BundleFeature{Feature: f.Feature, Allowance: f.Allowance})
 	}
+	renewable := in.Renewable == nil || *in.Renewable
 	return persistence.BundleInput{
+		Renewable:                  renewable,
 		Name:                       in.Name,
 		DurationDays:               in.DurationDays,
 		GraceDays:                  in.GraceDays,
@@ -195,6 +202,7 @@ func toBundleResponse(b persistence.Bundle) restmodels.BundleResponse {
 		GraceDays:                  b.GraceDays,
 		MaxActiveInstancesPerGroup: b.MaxActiveInstancesPerGroup,
 		Purchasable:                b.Purchasable,
+		Renewable:                  b.Renewable,
 		Features:                   toBundleFeatures(b.Features),
 		CreatedAt:                  b.CreatedAt,
 	}
@@ -227,19 +235,49 @@ func toInstanceResponse(bi persistence.BundleInstance, today dates.Date) restmod
 		subs = append(subs, toSubscriptionResponse(s, today))
 	}
 	return restmodels.BundleInstanceResponse{
-		ID:            bi.ID,
-		BundleID:      bi.BundleID,
-		BundleName:    bi.BundleName,
-		GroupID:       bi.GroupID,
-		StartDate:     bi.StartDate.String(),
-		PurchasedBy:   bi.PurchasedBy,
-		PurchasedAt:   bi.PurchasedAt,
-		TermsAccepted: bi.TermsAccepted,
-		DeactivatedBy: bi.DeactivatedBy,
-		DeactivatedAt: bi.DeactivatedAt,
-		Status:        string(domain.InstanceStatus(bi.Subscriptions, today)),
-		Subscriptions: subs,
+		ID:                 bi.ID,
+		BundleID:           bi.BundleID,
+		BundleName:         bi.BundleName,
+		GroupID:            bi.GroupID,
+		StartDate:          bi.StartDate.String(),
+		PurchasedBy:        bi.PurchasedBy,
+		PurchasedAt:        bi.PurchasedAt,
+		TermsAccepted:      bi.TermsAccepted,
+		DeactivatedBy:      bi.DeactivatedBy,
+		DeactivatedAt:      bi.DeactivatedAt,
+		AutoRenew:          bi.AutoRenew,
+		BundleRenewable:    bi.BundleRenewable,
+		BundleDurationDays: bi.BundleDurationDays,
+		Status:             string(domain.InstanceStatus(bi.Subscriptions, today)),
+		Subscriptions:      subs,
 	}
+}
+
+func dateString(d *dates.Date) *string {
+	if d == nil {
+		return nil
+	}
+	v := d.String()
+	return &v
+}
+
+func toHistoryResponses(events []persistence.Event) []restmodels.HistoryEntryResponse {
+	out := make([]restmodels.HistoryEntryResponse, 0, len(events))
+	for _, e := range events {
+		out = append(out, restmodels.HistoryEntryResponse{
+			ID:              e.ID,
+			Type:            string(e.Type),
+			OccurredAt:      e.OccurredAt,
+			ByUserID:        e.UserID,
+			PreviousEndDate: dateString(e.PreviousEndDate),
+			EndDate:         dateString(e.EndDate),
+			GraceDays:       e.GraceDays,
+			AutoRenew:       e.AutoRenew,
+			Feature:         e.Feature,
+			Reason:          e.Reason,
+		})
+	}
+	return out
 }
 
 func toInstanceResponses(instances []persistence.BundleInstance, today dates.Date) []restmodels.BundleInstanceResponse {

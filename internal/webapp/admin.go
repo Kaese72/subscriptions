@@ -138,6 +138,30 @@ func (app WebApp) AdminSetPurchasable(ctx context.Context, input *struct {
 	}{Body: toAdminBundleResponse(bundle)}, nil
 }
 
+// AdminSetRenewable sets whether a Bundle's instances can be renewed.
+// Allowed whether or not Bundle Instances reference it.
+func (app WebApp) AdminSetRenewable(ctx context.Context, input *struct {
+	Authorization string `header:"Authorization"`
+	BundleID      int64  `path:"bundleId"`
+	Body          restmodels.SetRenewableRequest
+}) (*struct {
+	Body restmodels.AdminBundleResponse
+}, error) {
+	if _, err := app.requirePlatformAdmin(ctx, input.Authorization); err != nil {
+		return nil, err
+	}
+	if err := app.store.SetBundleRenewable(ctx, input.BundleID, input.Body.Renewable); err != nil {
+		return nil, toHumaError(ctx, err, "bundle not found", "failed to update bundle")
+	}
+	bundle, err := app.store.GetBundle(ctx, input.BundleID)
+	if err != nil {
+		return nil, toHumaError(ctx, err, "bundle not found", "failed to get bundle")
+	}
+	return &struct {
+		Body restmodels.AdminBundleResponse
+	}{Body: toAdminBundleResponse(bundle)}, nil
+}
+
 // AdminListBundleInstances lists the Bundle Instances of every Group,
 // optionally only of one Group and/or one Bundle.
 func (app WebApp) AdminListBundleInstances(ctx context.Context, input *struct {
@@ -179,6 +203,25 @@ func (app WebApp) AdminDeactivate(ctx context.Context, input *struct {
 	return &struct {
 		Body restmodels.BundleInstanceResponse
 	}{Body: toInstanceResponse(bi, app.service.Today())}, nil
+}
+
+// AdminGetHistory returns the history of any Group's Bundle Instance.
+func (app WebApp) AdminGetHistory(ctx context.Context, input *struct {
+	Authorization string `header:"Authorization"`
+	InstanceID    int64  `path:"instanceId"`
+}) (*struct {
+	Body []restmodels.HistoryEntryResponse
+}, error) {
+	if _, err := app.requirePlatformAdmin(ctx, input.Authorization); err != nil {
+		return nil, err
+	}
+	events, err := app.service.History(ctx, input.InstanceID, nil)
+	if err != nil {
+		return nil, toHumaError(ctx, err, "bundle instance not found", "failed to get bundle instance history")
+	}
+	return &struct {
+		Body []restmodels.HistoryEntryResponse
+	}{Body: toHistoryResponses(events)}, nil
 }
 
 func (app WebApp) AdminGetAllowances(ctx context.Context, input *struct {
