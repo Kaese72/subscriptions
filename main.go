@@ -119,7 +119,7 @@ func runAPI() error {
 	internalRouter := mux.NewRouter()
 	internalRouter.Use(k8sauth.RequireServiceAccount(clientset, internalTrustedServiceAccountNames, config.Loaded.Internal.TokenAudience, namespace))
 	internalHumaConfig := huma.DefaultConfig("subscription-service-internal", "1.0.0")
-	internalHumaConfig.OpenAPIPath = "/subscription-service/internal/openapi"
+	internalHumaConfig.OpenAPIPath = "/service/subscriptions-internal/openapi"
 	internalHumaConfig.DocsPath = ""
 	app.RegisterInternal(humamux.New(internalRouter, internalHumaConfig))
 

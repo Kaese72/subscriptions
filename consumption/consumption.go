@@ -37,8 +37,8 @@ func IsKnownFeature(feature string) bool {
 }
 
 const (
-	ConsumePath = "/subscription-service/v0/internal/consumption/consume"
-	ReleasePath = "/subscription-service/v0/internal/consumption/release"
+	ConsumePath = "/service/subscriptions-internal/v0/consumption/consume"
+	ReleasePath = "/service/subscriptions-internal/v0/consumption/release"
 )
 
 // ConsumeRequest asks to consume Quantity of Feature for Group, for the thing

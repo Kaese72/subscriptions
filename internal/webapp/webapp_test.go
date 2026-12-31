@@ -114,7 +114,7 @@ func TestAdminEndpointsRequirePlatformAdmin(t *testing.T) {
 
 func TestConsumeUnknownFeature(t *testing.T) {
 	_, internalAPI, _ := setup(t, fakeUsers{})
-	resp := internalAPI.Post(prefix+"/internal/consumption/consume",
+	resp := internalAPI.Post(internalPrefix+"/consumption/consume",
 		map[string]interface{}{"groupId": 3, "feature": "nope", "distinguisher": "1"})
 	if resp.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("got %d: %s", resp.Code, resp.Body.String())
@@ -153,7 +153,7 @@ func TestConsumeRefusedIs409(t *testing.T) {
 	internalAPI := humatest.Wrap(t, humamux.New(mux.NewRouter(), huma.DefaultConfig("test-internal", "1.0.0")))
 	app.RegisterInternal(internalAPI)
 
-	resp := internalAPI.Post(prefix+"/internal/consumption/consume",
+	resp := internalAPI.Post(internalPrefix+"/consumption/consume",
 		map[string]interface{}{"groupId": 3, "feature": consumption.FeatureCloudConnectExposeOnCloud, "distinguisher": "1"})
 	if resp.Code != http.StatusConflict {
 		t.Fatalf("got %d: %s", resp.Code, resp.Body.String())

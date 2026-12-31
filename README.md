@@ -292,10 +292,10 @@ Purchasing and deactivating require the caller to be a member and an admin of th
 their use token, checked live on every request:
 
 * Membership: cloud-user-registry's internal
-  `/cloud-user-registry/v0/internal/groups/{groupId}/members/{userId}`, called as this service's
+  `/service/cloud-user-registry-internal/v0/groups/{groupId}/members/{userId}`, called as this service's
   own Kubernetes ServiceAccount.
 * Admin: cloud-user-registry's internal endpoints don't say whether a member is an admin, so this
-  service asks its public `/cloud-user-registry/v0/groups/current` with the user's own token
+  service asks its public `/service/cloud-user-registry/v0/groups/current` with the user's own token
   (in-cluster, at `user-registry.public-base-url`). Once cloud-user-registry's internal member
   endpoint also returns the admin flag, this second call can go.
 
@@ -334,13 +334,13 @@ and add that to `internalTrustedServiceAccountNames` in `main.go`, and allow it 
 
 ## Endpoints
 
-HTTP endpoints are formatted as `/subscription-service/vX/...`, where `vX` is bumped when we need
+HTTP endpoints are formatted as `/service/subscriptions/vX/...`, where `vX` is bumped when we need
 to make backwards incompatible changes (starting at `v0`). The prefix is chosen so it can't collide
 with a cloud-ui page: the cloud ingress routes by path prefix, and everything else goes to
 cloud-ui.
 
-* User endpoints: `/subscription-service/v0/...`
-* Admin endpoints: `/subscription-service/v0/admin/...`
+* User endpoints: `/service/subscriptions/v0/...`
+* Admin endpoints: `/service/subscriptions/v0/admin/...`
 * Internal endpoints (*Consume*, *Release*): served on a separate internal-only listener that the
   ingress never routes, like cloud-user-registry's port 8081. Callers authenticate as their own
   Kubernetes ServiceAccount, verified with the TokenReview API (`huemie-lib/k8sauth`).
@@ -353,7 +353,7 @@ though they differ from device-store's and will likely be aligned later:
 * JSON fields are camelCase (`groupId`, `startDate`).
 * List endpoints filter with plain query parameters (e.g. `?groupId=12&status=active`), not
   device-store's JSON `filters`/`sort` parameters.
-* OpenAPI and docs are served at `/subscription-service/openapi` and `/subscription-service/docs`,
+* OpenAPI and docs are served at `/service/subscriptions/openapi` and `/service/subscriptions/docs`,
   without auth.
 * List endpoints are not paginated, like the other cloud services.
 * Dates are `YYYY-MM-DD` strings, in UTC.
@@ -364,38 +364,38 @@ All act on the **Group** in the caller's use token.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/subscription-service/v0/features` | Known **Features** |
-| GET | `/subscription-service/v0/bundles` | Purchasable **Bundles** |
-| GET | `/subscription-service/v0/bundle-instances` | The **Group**'s **Bundle Instances**, with their **Subscriptions** and statuses |
-| POST | `/subscription-service/v0/bundle-instances` | Purchase: `{bundleId, startDate, termsAccepted, autoRenew}` (`autoRenew` optional, default false). **Group** admins only |
-| GET | `/subscription-service/v0/bundle-instances/{id}` | One **Bundle Instance** |
-| POST | `/subscription-service/v0/bundle-instances/{id}/renew` | Renew by hand, adding one period. **Group** admins only |
-| PUT | `/subscription-service/v0/bundle-instances/{id}/auto-renew` | `{autoRenew}`. **Group** admins only |
-| GET | `/subscription-service/v0/bundle-instances/{id}/history` | The instance's [history](#bundle-instance-history), oldest first |
-| POST | `/subscription-service/v0/bundle-instances/{id}/deactivate` | Deactivate: `{graceDays}`. **Group** admins only |
-| GET | `/subscription-service/v0/allowances?date=` | **Combined Allowances** and **Consumption** per **Feature** (default today) |
+| GET | `/service/subscriptions/v0/features` | Known **Features** |
+| GET | `/service/subscriptions/v0/bundles` | Purchasable **Bundles** |
+| GET | `/service/subscriptions/v0/bundle-instances` | The **Group**'s **Bundle Instances**, with their **Subscriptions** and statuses |
+| POST | `/service/subscriptions/v0/bundle-instances` | Purchase: `{bundleId, startDate, termsAccepted, autoRenew}` (`autoRenew` optional, default false). **Group** admins only |
+| GET | `/service/subscriptions/v0/bundle-instances/{id}` | One **Bundle Instance** |
+| POST | `/service/subscriptions/v0/bundle-instances/{id}/renew` | Renew by hand, adding one period. **Group** admins only |
+| PUT | `/service/subscriptions/v0/bundle-instances/{id}/auto-renew` | `{autoRenew}`. **Group** admins only |
+| GET | `/service/subscriptions/v0/bundle-instances/{id}/history` | The instance's [history](#bundle-instance-history), oldest first |
+| POST | `/service/subscriptions/v0/bundle-instances/{id}/deactivate` | Deactivate: `{graceDays}`. **Group** admins only |
+| GET | `/service/subscriptions/v0/allowances?date=` | **Combined Allowances** and **Consumption** per **Feature** (default today) |
 
 ### Admin endpoints (port 8080, use token of a platform admin)
 
 | Method | Path | |
 |---|---|---|
-| GET, POST | `/subscription-service/v0/admin/bundles` | List (with `inUse`) and create **Bundles** |
-| GET, PUT, DELETE | `/subscription-service/v0/admin/bundles/{id}` | Get, replace and delete; 409 once in use |
-| PUT | `/subscription-service/v0/admin/bundles/{id}/purchasable` | `{purchasable}`, allowed any time |
-| PUT | `/subscription-service/v0/admin/bundles/{id}/renewable` | `{renewable}`, allowed any time |
-| GET | `/subscription-service/v0/admin/bundle-instances?groupId=&bundleId=` | **Bundle Instances** of every **Group** |
-| GET | `/subscription-service/v0/admin/bundle-instances/{id}/history` | Any **Group**'s instance history |
-| POST | `/subscription-service/v0/admin/bundle-instances/{id}/deactivate` | Deactivate any **Group**'s **Bundle Instance** |
-| GET | `/subscription-service/v0/admin/groups/{groupId}/allowances?date=` | A **Group**'s **Combined Allowances** |
-| GET | `/subscription-service/v0/admin/consumption?groupId=&feature=` | **Consumption** records |
-| DELETE | `/subscription-service/v0/admin/consumption?groupId=&feature=&distinguisher=` | Delete one (orphan cleanup) |
+| GET, POST | `/service/subscriptions/v0/admin/bundles` | List (with `inUse`) and create **Bundles** |
+| GET, PUT, DELETE | `/service/subscriptions/v0/admin/bundles/{id}` | Get, replace and delete; 409 once in use |
+| PUT | `/service/subscriptions/v0/admin/bundles/{id}/purchasable` | `{purchasable}`, allowed any time |
+| PUT | `/service/subscriptions/v0/admin/bundles/{id}/renewable` | `{renewable}`, allowed any time |
+| GET | `/service/subscriptions/v0/admin/bundle-instances?groupId=&bundleId=` | **Bundle Instances** of every **Group** |
+| GET | `/service/subscriptions/v0/admin/bundle-instances/{id}/history` | Any **Group**'s instance history |
+| POST | `/service/subscriptions/v0/admin/bundle-instances/{id}/deactivate` | Deactivate any **Group**'s **Bundle Instance** |
+| GET | `/service/subscriptions/v0/admin/groups/{groupId}/allowances?date=` | A **Group**'s **Combined Allowances** |
+| GET | `/service/subscriptions/v0/admin/consumption?groupId=&feature=` | **Consumption** records |
+| DELETE | `/service/subscriptions/v0/admin/consumption?groupId=&feature=&distinguisher=` | Delete one (orphan cleanup) |
 
 ### Internal endpoints (port 8081, Kubernetes ServiceAccount token)
 
 | Method | Path | |
 |---|---|---|
-| POST | `/subscription-service/v0/internal/consumption/consume` | *Consume*: `{groupId, feature, distinguisher, quantity?}` → `{alreadyConsumed, allowance, consumed}` |
-| POST | `/subscription-service/v0/internal/consumption/release` | *Release*: `{groupId, feature, distinguisher}` |
+| POST | `/service/subscriptions-internal/v0/consumption/consume` | *Consume*: `{groupId, feature, distinguisher, quantity?}` → `{alreadyConsumed, allowance, consumed}` |
+| POST | `/service/subscriptions-internal/v0/consumption/release` | *Release*: `{groupId, feature, distinguisher}` |
 
 A refused *Consume* is a `409 Conflict`, with a problem JSON body that also carries the
 **Group**'s `allowance` and what it has `consumed`.

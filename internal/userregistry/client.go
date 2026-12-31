@@ -47,7 +47,7 @@ func (c httpClient) IsPlatformAdmin(ctx context.Context, userID int64) (bool, er
 	if err != nil {
 		return false, err
 	}
-	err = c.get(ctx, c.baseURL+"/cloud-user-registry/v0/internal/users/"+strconv.FormatInt(userID, 10)+"/platform-admin", authorization, &out)
+	err = c.get(ctx, c.baseURL+"/service/cloud-user-registry-internal/v0/users/"+strconv.FormatInt(userID, 10)+"/platform-admin", authorization, &out)
 	return out.PlatformAdmin, err
 }
 
@@ -59,7 +59,7 @@ func (c httpClient) IsGroupMember(ctx context.Context, groupID int64, userID int
 	if err != nil {
 		return false, err
 	}
-	err = c.get(ctx, fmt.Sprintf("%s/cloud-user-registry/v0/internal/groups/%d/members/%d", c.baseURL, groupID, userID), authorization, &out)
+	err = c.get(ctx, fmt.Sprintf("%s/service/cloud-user-registry-internal/v0/groups/%d/members/%d", c.baseURL, groupID, userID), authorization, &out)
 	return out.IsMember, err
 }
 
@@ -70,7 +70,7 @@ func (c httpClient) IsCurrentGroupAdmin(ctx context.Context, authHeader string) 
 	var out struct {
 		Admin bool `json:"admin"`
 	}
-	err := c.get(ctx, c.publicBaseURL+"/cloud-user-registry/v0/groups/current", authHeader, &out)
+	err := c.get(ctx, c.publicBaseURL+"/service/cloud-user-registry/v0/groups/current", authHeader, &out)
 	return out.Admin, err
 }
 

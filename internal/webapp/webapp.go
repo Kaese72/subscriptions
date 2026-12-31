@@ -23,9 +23,12 @@ import (
 )
 
 const (
-	prefix      = "/subscription-service/v0"
-	OpenAPIPath = "/subscription-service/openapi"
-	DocsPath    = "/subscription-service/docs"
+	prefix = "/service/subscriptions/v0"
+	// internalPrefix is subscriptions-internal: the Consume/Release API
+	// other services call, served by the internal web app on its own port.
+	internalPrefix = "/service/subscriptions-internal/v0"
+	OpenAPIPath    = "/service/subscriptions/openapi"
+	DocsPath       = "/service/subscriptions/docs"
 )
 
 type WebApp struct {
@@ -71,11 +74,11 @@ func (app WebApp) Register(api huma.API) {
 // handlers don't authenticate the caller: api's router must require an
 // allow-listed Kubernetes ServiceAccount (huemie-lib/k8sauth, see main.go).
 func (app WebApp) RegisterInternal(api huma.API) {
-	huma.Post(api, prefix+"/internal/consumption/consume", app.Consume, func(o *huma.Operation) {
+	huma.Post(api, internalPrefix+"/consumption/consume", app.Consume, func(o *huma.Operation) {
 		o.Description = "Consumes a Feature for a Group. Refused with 409 Conflict (with allowance and consumed in the body) if it would exceed the Group's allowance."
 		o.Errors = append(o.Errors, consumption.RefusedStatus)
 	})
-	huma.Post(api, prefix+"/internal/consumption/release", app.Release)
+	huma.Post(api, internalPrefix+"/consumption/release", app.Release)
 }
 
 // ---- Authentication and authorization ----
